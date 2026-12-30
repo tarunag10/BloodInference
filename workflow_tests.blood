@@ -1,0 +1,37 @@
+namespace blood_inference
+
+test "workflow case 1" {
+    let encoded = process_json("{\"budget\":10,\"items\":[{\"id\":\"a\",\"prompt_tokens\":3,\"output_tokens\":4},{\"id\":\"b\",\"prompt_tokens\":4,\"output_tokens\":4}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.admitted.len() == 1
+    assert result.admitted[0] == "a"
+    assert result.deferred.len() == 1
+    assert result.deferred[0] == "b"
+    assert result.used == 7
+}
+
+test "workflow case 2" {
+    let encoded = process_json("{\"budget\":10,\"items\":[{\"id\":\"\",\"prompt_tokens\":1,\"output_tokens\":1}]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == false
+    assert result.error == "invalid or duplicate request"
+    assert result.admitted.len() == 0
+
+    assert result.deferred.len() == 0
+
+    assert result.used == 0
+}
+
+test "workflow case 3" {
+    let encoded = process_json("{\"budget\":0,\"items\":[]}")?
+    let result = std.json.decode<Response>(encoded)?
+    assert result.ok == true
+    assert result.error == ""
+    assert result.admitted.len() == 0
+
+    assert result.deferred.len() == 0
+
+    assert result.used == 0
+}
