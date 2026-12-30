@@ -1,0 +1,62 @@
+[
+  {
+    "input": {
+      "budget": 10,
+      "items": [
+        {
+          "id": "a",
+          "prompt_tokens": 3,
+          "output_tokens": 4
+        },
+        {
+          "id": "b",
+          "prompt_tokens": 4,
+          "output_tokens": 4
+        }
+      ]
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": [
+        "a"
+      ],
+      "deferred": [
+        "b"
+      ],
+      "used": 7
+    }
+  },
+  {
+    "input": {
+      "budget": 10,
+      "items": [
+        {
+          "id": "",
+          "prompt_tokens": 1,
+          "output_tokens": 1
+        }
+      ]
+    },
+    "expected": {
+      "ok": false,
+      "error": "invalid or duplicate request",
+      "admitted": [],
+      "deferred": [],
+      "used": 0
+    }
+  },
+  {
+    "input": {
+      "budget": 0,
+      "items": []
+    },
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": [],
+      "deferred": [],
+      "used": 0
+    }
+  }
+]
