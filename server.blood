@@ -1,0 +1,355 @@
+namespace bloodinfer
+
+const CHAT_CTX: u64 = 2048
+const MAX_NEW_CAP: u64 = 512
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.get_route("/api/models"),
+        http.get_route("/api/stats"),
+        http.post_route("/api/chat"),
+        http.post_route("/api/generate"),
+    ]
+}
+
+@derive(std.Json)
+struct ChatMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+struct ChatRequest {
+    messages: Vec<ChatMessage>,
+    @std.Json(default: true) max_tokens: Option<u64>,
+    @std.Json(default: true) temperature: Option<f32>,
+    @std.Json(default: true) top_k: Option<u64>,
+    @std.Json(default: true) top_p: Option<f32>,
+    @std.Json(default: true) seed: Option<u64>,
+    @std.Json(default: true) repetition_penalty: Option<f32>,
+}
+
+@derive(std.Json)
+struct GenResponse {
+    text: str,
+    tokens: u64,
+    tok_s: f64,
+    ms: f64,
+    prompt_tokens: u64,
+    prefill_ms: f64,
+    ttft_ms: f64,
+}
+
+@derive(std.Json)
+struct Health {
+    ok: bool,
+    model: str,
+    arch: str,
+    layers: u64,
+    embd: u64,
+    vocab: u64,
+    requests: u64,
+    tokens_generated: u64,
+}
+
+@derive(std.Json)
+struct ModelInfo {
+    id: str,
+    arch: str,
+    layers: u64,
+    embd: u64,
+    vocab: u64,
+    tokens: u64,
+}
+
+@derive(std.Json)
+struct Models {
+    models: Vec<ModelInfo>,
+}
+
+@derive(std.Json)
+struct Stats {
+    requests: u64,
+    tokens_generated: u64,
+    total_gen_ns: u64,
+    avg_tok_s: f64,
+}
+
+/// Server state behind one mutex: the loaded model and running counters.
+pub struct ServerState {
+    pub model: Model,
+    pub model_id: str,
+    pub requests: u64,
+    pub tokens_generated: u64,
+    pub gen_ns: u64,
+}
+
+pub fn ServerState.new(move model: Model, move model_id: str) -> ServerState {
+    ServerState { model, model_id, requests: 0u64, tokens_generated: 0u64, gen_ns: 0u64 }
+}
+
+struct ChatOut {
+    text: str,
+    ids: Vec<u32>,
+    tokens: u64,
+    prompt_tokens: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+    ttft_ns: u64,
+}
+
+fn run_chat(m: Model, msgs: Vec<Msg>, params: SampleParams, max_tokens: u64, ctx: u64) -> ChatOut {
+    let prompt_text: str = chatml(msgs)
+    let prompt: Vec<u32> = m.tok.encode(prompt_text)
+    let t0: u64 = std.perf.now_ns()
+    let g: Gen = Gen.begin(m, prompt, params, max_tokens, ctx)
+    let t1: u64 = std.perf.now_ns()
+    let ids: Vec<u32> = Vec.new<u32>()
+    let ttft: u64 = t1
+    let first: bool = false
+    loop {
+        let tok: Option<u32> = Gen.next(mut g, m)
+        if tok is .Some(id) {
+            if !first {
+                ttft = std.perf.now_ns()
+                first = true
+            }
+            ids.push(id)
+        } else {
+            break
+        }
+    }
+    let t2: u64 = std.perf.now_ns()
+    ChatOut {
+        text: m.tok.decode(ids),
+        tokens: ids.len(),
+        ids,
+        prompt_tokens: prompt.len(),
+        prefill_ns: t1 - t0,
+        decode_ns: t2 - t1,
+        ttft_ns: ttft - t0,
+    }
+}
+
+fn tok_s_of(n: u64, ns: u64) -> f64 {
+    if ns == 0u64 || n == 0u64 { 0.0 } else { n.to_f64() / (ns.to_f64() / 1_000_000_000.0) }
+}
+
+/// Builds a complete SSE body (`text/event-stream`, one `data:` JSON event per token plus a final
+/// `done` event). Shipped as one buffered response by the http.App handler.
+fn build_sse(m: Model, out: ChatOut) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(out.text.len * 2u64 + out.tokens * 32u64 + 512u64)
+    for i in 0..out.ids.len() {
+        let one: Vec<u32> = [out.ids[i]]
+        let piece: str = m.tok.decode(one)
+        b.push_str("data: {\"token\":\"")
+        b.push_str(json_escape(piece))
+        b.push_str("\",\"id\":${out.ids[i].to_u64()}}\n\n")
+    }
+    let ms: f64 = out.decode_ns.to_f64() / 1_000_000.0
+    let prompt_ms: f64 = out.prefill_ns.to_f64() / 1_000_000.0
+    let ttft_ms: f64 = out.ttft_ns.to_f64() / 1_000_000.0
+    b.push_str("data: {\"done\":true,\"tokens\":${out.tokens},\"tok_s\":${tok_s_of(out.tokens, out.decode_ns)},\"ms\":${ms},\"prompt_tokens\":${out.prompt_tokens},\"ctx\":${CHAT_CTX},\"prefill_ms\":${prompt_ms},\"ttft_ms\":${ttft_ms},\"text\":\"")
+    b.push_str(json_escape(out.text))
+    b.push_str("\"}\n\n")
+    b.finish()
+}
+
+fn build_msgs(req: ChatRequest) -> Vec<Msg> {
+    let msgs: Vec<Msg> = Vec.with_capacity<Msg>(req.messages.len())
+    for m in req.messages {
+        msgs.push(Msg { role: m.role.clone(), content: m.content.clone() })
+    }
+    msgs
+}
+
+priv fn parse_chat(req: http.Request) -> Option<ChatRequest> {
+    let body: [u8] = req.body_bytes()
+    if body.len > 1_048_576u64 { return .None }
+    let parsed: ChatRequest = std.json.decode_bytes<ChatRequest>(body) catch { _ => return .None }
+    .Some(parsed)
+}
+
+priv fn sse_response(move body: str) -> http.Response {
+    http.Response.text(200, body)
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Request) -> http.Response {
+    match req.route_id() {
+        0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => {
+            let h: Health = std.sync.Shared.with_mutex(state, { s =>
+                Health {
+                    ok: true,
+                    model: s.model_id.clone(),
+                    arch: s.model.arch.clone(),
+                    layers: s.model.n_layer,
+                    embd: s.model.n_embd,
+                    vocab: s.model.vocab,
+                    requests: s.requests,
+                    tokens_generated: s.tokens_generated,
+                }
+            })
+            http.Response.json(200, h)
+        }
+        2u32 => {
+            let ms: Vec<ModelInfo> = std.sync.Shared.with_mutex(state, { s =>
+                let out: Vec<ModelInfo> = Vec.with_capacity<ModelInfo>(1u64)
+                out.push(ModelInfo { id: s.model_id.clone(), arch: s.model.arch.clone(), layers: s.model.n_layer, embd: s.model.n_embd, vocab: s.model.vocab, tokens: s.model.tok.len() })
+                out
+            })
+            http.Response.json(200, Models { models: ms })
+        }
+        3u32 => {
+            let st: Stats = std.sync.Shared.with_mutex(state, { s =>
+                Stats { requests: s.requests, tokens_generated: s.tokens_generated, total_gen_ns: s.gen_ns, avg_tok_s: tok_s_of(s.tokens_generated, s.gen_ns) }
+            })
+            http.Response.json(200, st)
+        }
+        4u32 => {
+            let .Some(parsed) = parse_chat(req) else {
+                return http.Response.error_json(400, "invalid_json", "body must be {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}")
+            }
+            if parsed.messages.len() == 0u64 {
+                return http.Response.error_json(400, "empty_messages", "messages must not be empty")
+            }
+            if parsed.messages.len() > 64u64 {
+                return http.Response.error_json(400, "too_many_messages", "at most 64 messages")
+            }
+            let msgs: Vec<Msg> = build_msgs(parsed)
+            let max_tokens: u64 = clamp_new(parsed.max_tokens)
+            let params: SampleParams = SampleParams {
+                temperature: parsed.temperature ?? 0.7,
+                top_k: parsed.top_k ?? 40u64,
+                top_p: parsed.top_p ?? 0.9,
+                rep_penalty: parsed.repetition_penalty ?? 1.1,
+                seed: parsed.seed ?? 7u64,
+            }
+            let body: str = std.sync.Shared.with_mutex(state, { mut s =>
+                let out: ChatOut = run_chat(s.model, msgs, params, max_tokens, CHAT_CTX)
+                s.requests += 1u64
+                s.tokens_generated += out.tokens
+                s.gen_ns += out.decode_ns
+                build_sse(s.model, out)
+            })
+            sse_response(move body)
+        }
+        5u32 => {
+            let .Some(parsed) = parse_chat(req) else {
+                return http.Response.error_json(400, "invalid_json", "body must be {\"messages\":[{\"role\":\"user\",\"content\":\"...\"}]}")
+            }
+            if parsed.messages.len() == 0u64 {
+                return http.Response.error_json(400, "empty_messages", "messages must not be empty")
+            }
+            let msgs: Vec<Msg> = build_msgs(parsed)
+            let max_tokens: u64 = clamp_new(parsed.max_tokens)
+            let params: SampleParams = SampleParams {
+                temperature: parsed.temperature ?? 0.0,
+                top_k: parsed.top_k ?? 0u64,
+                top_p: parsed.top_p ?? 1.0,
+                rep_penalty: parsed.repetition_penalty ?? 1.1,
+                seed: parsed.seed ?? 7u64,
+            }
+            let resp: GenResponse = std.sync.Shared.with_mutex(state, { mut s =>
+                let out: ChatOut = run_chat(s.model, msgs, params, max_tokens, CHAT_CTX)
+                s.requests += 1u64
+                s.tokens_generated += out.tokens
+                s.gen_ns += out.decode_ns
+                GenResponse {
+                    text: out.text.clone(),
+                    tokens: out.tokens,
+                    tok_s: tok_s_of(out.tokens, out.decode_ns),
+                    ms: out.decode_ns.to_f64() / 1_000_000.0,
+                    prompt_tokens: out.prompt_tokens,
+                    prefill_ms: out.prefill_ns.to_f64() / 1_000_000.0,
+                    ttft_ms: out.ttft_ns.to_f64() / 1_000_000.0,
+                }
+            })
+            http.Response.json(200, resp)
+        }
+        _ => http.Response.error_json(404, "not_found", "route not found"),
+    }
+}
+
+fn clamp_new(v: Option<u64>) -> u64 {
+    let n: u64 = v ?? 64u64
+    if n < 1u64 { 1u64 } else if n > MAX_NEW_CAP { MAX_NEW_CAP } else { n }
+}
+
+fn make_shared(move model: Model, move model_id: str) -> std.sync.Shared<std.sync.Mutex<ServerState>> {
+    std.sync.Shared.new_mutex<ServerState>(ServerState.new(move model, move model_id))
+}
+
+/// `http.App` layer: owns the model and serves the JSON API, SSE chat and inline UI.
+pub layer App(move model: Model, move model_id: str): http.App {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = make_shared(model, model_id)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        dispatch(state, req)
+    }
+}
+
+priv fn arg_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+fn basename_of(p: str) -> str {
+    let n: u64 = p.len
+    let last: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if p.byte(i) == 47u8 { last = i + 1u64 }
+        continue(i + 1u64)
+    }
+    if last < n { p[last..n].clone() } else { "model".clone() }
+}
+
+/// `serve` subcommand: loads `--model`, then serves HTTP until killed.
+pub fn serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let mp: str = arg_value(args, "--model", "")
+    if mp.len() == 0 {
+        std.sys.Stdio.eprintln("bloodinfer: serve needs --model PATH")
+        return 2u8
+    }
+    let port_s: str = arg_value(args, "--port", "")
+    let port_env: str = std.sys.Env.var_non_empty("BLOOD_PORT") ?? ""
+    let ps: str = if port_s.len() > 0 { port_s } else if port_env.len() > 0 { port_env } else { "8116".clone() }
+    let port: u64 = std.num.parse_u64(ps) catch { _ => 8116u64 }
+    let t0: u64 = std.perf.now_ns()
+    let m: Model = load(mp) catch {
+        _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
+    }
+    let load_ns: u64 = std.perf.now_ns() - t0
+    let id: str = basename_of(mp)
+    std.sys.Stdio.eprintln("bloodinfer: loaded ${mp} in ${load_ns.to_f64() / 1_000_000.0} ms (${m.n_layer} layers, ${m.vocab} vocab)")
+    provide { App(move m, move id) } {
+        std.sys.Stdio.eprintln("bloodinfer: serving http://127.0.0.1:${port.to_u16()}  (UI at /, API at /api/*)")
+        try {
+            http.serve(port.to_u16())?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodinfer: serve failed")
+                1u8
+            }
+        }
+    }
+}

@@ -1,5 +1,282 @@
 namespace bloodinfer
 
-pub fn main() -> u8 {
+const DEFAULT_CTX: u64 = 2048
+
+priv fn usage() -> str {
+    "usage: bloodinfer <command> [flags]\n\ncommands:\n  info --model PATH                      metadata, tensors, tokenizer stats as JSON\n  tokenize --model PATH \"text\"           token ids for text (JSON)\n  gen --model PATH --prompt \"...\" [--max-new 32] [--temp 0] [--top-k 40] [--top-p 0.9]\n      [--seed 7] [--rep 1.1] [--raw] [--json]   generate text\n  bench --model PATH [--tiny] [--max-new 32]     load/prefill/decode timings as JSON\n  serve --model PATH [--port 8116]       HTTP API + chat UI\n  help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if std.text.cmp(a, flag) == .Equal { return true }
+    }
+    false
+}
+
+priv fn flag_f32(args: Vec<str>, flag: str, fallback: f32) -> f32 {
+    let s: str = flag_value(args, flag, "")
+    if s.len() == 0 { return fallback }
+    let v: f64 = std.num.parse_f64(s) catch { _ => return fallback }
+    v.to_f32()
+}
+
+priv fn flag_u64(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let s: str = flag_value(args, flag, "")
+    if s.len() == 0 { return fallback }
+    std.num.parse_u64(s) catch { _ => fallback }
+}
+
+/// Escape `s` as a JSON string body (without quotes).
+pub fn json_escape(s: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(s.len + 8u64)
+    let i: u64 = 0
+    loop {
+        if i >= s.len { break }
+        let c: u8 = s.byte(i)
+        if c == 34u8 { b.push_str("\\\""); i += 1u64 }
+        else if c == 92u8 { b.push_str("\\\\"); i += 1u64 }
+        else if c == 10u8 { b.push_str("\\n"); i += 1u64 }
+        else if c == 13u8 { b.push_str("\\r"); i += 1u64 }
+        else if c == 9u8 { b.push_str("\\t"); i += 1u64 }
+        else if c < 32u8 {
+            b.push_str("\\u00")
+            b.push_str(hex_digit(c >> 4u8))
+            b.push_str(hex_digit(c & 15u8))
+            i += 1u64
+        } else if c < 128u8 {
+            b.push_str(s[i..i + 1u64])
+            i += 1u64
+        } else {
+            let (sc, l) = scalar_at(s, i)
+            b.push_str(s[i..i + l])
+            i += l
+        }
+    }
+    b.finish()
+}
+
+priv fn hex_digit(n: u8) -> str {
+    if n < 10u8 { "${n.to_u64()}" } else { "abcdef"[n.to_u64() - 10u64..n.to_u64() - 9u64].clone() }
+}
+
+fn model_path(args: Vec<str>) -> str {
+    let p: str = flag_value(args, "--model", "")
+    if p.len() == 0 { flag_value(args, "-m", "") } else { p }
+}
+
+fn positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 1..args.len() {
+        if args[i].starts_with("--") { continue }
+        if i >= 2u64 && args[i - 1u64].starts_with("--")
+            && args[i - 1u64] != "--json" && args[i - 1u64] != "--raw" && args[i - 1u64] != "--tiny" {
+            continue
+        }
+        out.push(args[i].clone())
+    }
+    out
+}
+
+priv fn print_info(m: Model) -> u8 needs { std.sys.Stdio } {
+    let nbytes: u64 = m.bytes().len
+    std.sys.Stdio.write_out("{\"engine\":\"bloodinfer\",\"arch\":\"${m.arch}\",\"layers\":${m.n_layer},\"embd\":${m.n_embd},\"heads\":${m.n_head},\"kv_heads\":${m.n_head_kv},\"head_dim\":${m.head_dim},\"ffn\":${m.n_ff},\"vocab\":${m.vocab},\"bos\":${m.bos},\"eos\":${m.eos},\"rope_base\":${m.rope_base},\"rms_eps\":${m.rms_eps},\"tensors\":${m.tensor_count},\"bytes\":${nbytes},\"tokenizer\":{\"tokens\":${m.tok.len()},\"merges\":${m.tok.merge_count()},\"specials\":${m.tok.specials.len()}}}\n") ?? ()
     0u8
+}
+
+priv fn cmd_tokenize(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mp: str = model_path(args)
+    if mp.len() == 0 {
+        std.sys.Stdio.eprintln("bloodinfer: tokenize needs --model PATH")
+        return 2u8
+    }
+    let pos: Vec<str> = positionals(args)
+    if pos.len() == 0 {
+        std.sys.Stdio.eprintln("bloodinfer: tokenize needs text")
+        return 2u8
+    }
+    let m: Model = load(mp) catch {
+        _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
+    }
+    let ids: Vec<u32> = m.tok.encode(pos[0])
+    let b: std.text.Builder = std.text.Builder.with_capacity(ids.len() * 8u64 + 16u64)
+    b.push_str("{\"ids\":[")
+    for i in 0..ids.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("${ids[i].to_u64()}")
+    }
+    b.push_str("],\"count\":${ids.len()}}\n")
+    std.sys.Stdio.write_out(b.finish()) ?? ()
+    0u8
+}
+
+/// Generates text for `prompt_text`. Returns `(text, ids, prefill_ns, decode_ns, ttft_ns)`.
+fn gen_run(m: Model, prompt_text: str, params: SampleParams, max_new: u64, ctx: u64) -> (str, Vec<u32>, u64, u64, u64) {
+    let prompt: Vec<u32> = m.tok.encode(prompt_text)
+    let t0: u64 = std.perf.now_ns()
+    let g: Gen = Gen.begin(m, prompt, params, max_new, ctx)
+    let t1: u64 = std.perf.now_ns()
+    let ids: Vec<u32> = Vec.new<u32>()
+    let ttft: u64 = t1
+    let first: bool = false
+    loop {
+        let tok: Option<u32> = Gen.next(mut g, m)
+        if tok is .Some(id) {
+            if !first {
+                ttft = std.perf.now_ns()
+                first = true
+            }
+            ids.push(id)
+        } else {
+            break
+        }
+    }
+    let t2: u64 = std.perf.now_ns()
+    let text: str = m.tok.decode(ids)
+    (text, ids, t1 - t0, t2 - t1, ttft - t0)
+}
+
+priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mp: str = model_path(args)
+    if mp.len() == 0 {
+        std.sys.Stdio.eprintln("bloodinfer: gen needs --model PATH")
+        return 2u8
+    }
+    let prompt_raw: str = flag_value(args, "--prompt", "")
+    if prompt_raw.len() == 0 {
+        std.sys.Stdio.eprintln("bloodinfer: gen needs --prompt TEXT")
+        return 2u8
+    }
+    let raw: bool = has_flag(args, "--raw")
+    let prompt: str = if raw {
+        prompt_raw
+    } else {
+        let msgs: Vec<Msg> = [Msg { role: "user".clone(), content: prompt_raw }]
+        chatml(msgs)
+    }
+    let params: SampleParams = SampleParams {
+        temperature: flag_f32(args, "--temp", 0.0),
+        top_k: flag_u64(args, "--top-k", 40u64),
+        top_p: flag_f32(args, "--top-p", 0.9),
+        rep_penalty: flag_f32(args, "--rep", 1.1),
+        seed: flag_u64(args, "--seed", 7u64),
+    }
+    let max_new: u64 = flag_u64(args, "--max-new", 32u64)
+    let ctx: u64 = flag_u64(args, "--ctx", DEFAULT_CTX)
+    let tload: u64 = std.perf.now_ns()
+    let m: Model = load(mp) catch {
+        _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
+    }
+    let load_ns: u64 = std.perf.now_ns() - tload
+    let (text, ids, prefill_ns, decode_ns, ttft_ns) = gen_run(m, prompt, params, max_new, ctx)
+    let n: u64 = ids.len()
+    let ms: f64 = decode_ns.to_f64() / 1_000_000.0
+    let tok_s: f64 = if decode_ns > 0u64 { n.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
+    if has_flag(args, "--json") {
+        let b: std.text.Builder = std.text.Builder.with_capacity(text.len + 256u64)
+        b.push_str("{\"text\":\"")
+        b.push_str(json_escape(text))
+        b.push_str("\",\"ids\":[")
+        for i in 0..ids.len() {
+            if i > 0u64 { b.push_str(",") }
+            b.push_str("${ids[i].to_u64()}")
+        }
+        b.push_str("],\"tokens\":${n},\"prompt_tokens\":${m.tok.encode(prompt).len()},\"tok_s\":${tok_s},\"ms\":${ms},\"load_ms\":${load_ns.to_f64() / 1_000_000.0},\"prefill_ms\":${prefill_ns.to_f64() / 1_000_000.0},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0}}\n")
+        std.sys.Stdio.write_out(b.finish()) ?? ()
+    } else {
+        std.sys.Stdio.write_out("${text}\n") ?? ()
+        std.sys.Stdio.write_out("tokens=${n} tok_s=${tok_s} decode_ms=${ms} prefill_ms=${prefill_ns.to_f64() / 1_000_000.0} ttft_ms=${ttft_ns.to_f64() / 1_000_000.0} load_ms=${load_ns.to_f64() / 1_000_000.0}\n") ?? ()
+    }
+    0u8
+}
+
+/// Measures load, prefill and decode (greedy) and returns one JSON object.
+pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str needs { std.sys.Fs } {
+    let tload: u64 = std.perf.now_ns()
+    let m: Model = try { load(mp)? } catch { _ => return "{\"error\":\"load_failed\"}" }
+    let load_ns: u64 = std.perf.now_ns() - tload
+    let params: SampleParams = SampleParams { temperature: 0.0, top_k: 0u64, top_p: 1.0, rep_penalty: 1.0, seed: 7u64 }
+    let prompt: Vec<u32> = m.tok.encode(prompt_text)
+    let t1: u64 = std.perf.now_ns()
+    let g: Gen = Gen.begin(m, prompt, params, max_new, ctx)
+    let prefill_ns: u64 = std.perf.now_ns() - t1
+    let t2: u64 = std.perf.now_ns()
+    let first_ns: u64 = 0u64
+    let n: u64 = 0u64
+    loop {
+        let tok: Option<u32> = Gen.next(mut g, m)
+        if tok is .Some(_id) {
+            if n == 0u64 { first_ns = std.perf.now_ns() - t2 }
+            n += 1u64
+        } else {
+            break
+        }
+    }
+    let decode_ns: u64 = std.perf.now_ns() - t2
+    let tok_s: f64 = if decode_ns > 0u64 { n.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
+    let ttft_ns: u64 = prefill_ns + first_ns
+    "{\"model\":\"${json_escape(mp)}\",\"arch\":\"${m.arch}\",\"layers\":${m.n_layer},\"embd\":${m.n_embd},\"vocab\":${m.vocab},\"prompt_tokens\":${prompt.len()},\"new_tokens\":${n},\"load_ns\":${load_ns},\"prefill_ns\":${prefill_ns},\"decode_ns\":${decode_ns},\"ttft_ns\":${ttft_ns},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0},\"decode_tok_s\":${tok_s}}"
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tiny: bool = has_flag(args, "--tiny")
+    let given: str = model_path(args)
+    let mp: str = if given.len() == 0 { "bench/tiny.gguf".clone() } else { given }
+    let max_new: u64 = flag_u64(args, "--max-new", 32u64)
+    let prompt: str = if tiny {
+        "abc".clone()
+    } else if flag_value(args, "--prompt", "").len() > 0 {
+        flag_value(args, "--prompt", "")
+    } else {
+        let msgs: Vec<Msg> = [Msg { role: "user".clone(), content: "Name three fruits.".clone() }]
+        chatml(msgs)
+    }
+    let ctx: u64 = if tiny { 64u64 } else { DEFAULT_CTX }
+    std.sys.Stdio.write_out("${bench_report(mp, prompt, max_new, ctx)}\n") ?? ()
+    0u8
+}
+
+priv fn run() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0 { return 0u8 }
+    let cmd: str = args[0]
+    match cmd {
+        "help" | "--help" | "-h" => {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            0u8
+        }
+        "info" => {
+            let mp: str = model_path(args)
+            if mp.len() == 0 {
+                std.sys.Stdio.eprintln("bloodinfer: info needs --model PATH")
+                return 2u8
+            }
+            let m: Model = load(mp) catch {
+                _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
+            }
+            print_info(m)
+        }
+        "tokenize" => cmd_tokenize(args),
+        "gen" => cmd_gen(args),
+        "bench" => cmd_bench(args),
+        "serve" => serve_cmd(args),
+        _ => {
+            std.sys.Stdio.eprintln(usage())
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
 }

@@ -1,0 +1,178 @@
+namespace bloodinfer
+
+/// xorshift64* deterministic RNG (no effects, seeded explicitly for reproducible sampling).
+@derive(Copy)
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.seed(s: u64) -> Rng {
+    let x: u64 = if s == 0u64 { 0x9E3779B97F4A7C15u64 } else { s }
+    Rng { state: x }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    let a: u64 = x ^ (x << 13u64)
+    let b: u64 = a ^ (a >> 7u64)
+    let c: u64 = b ^ (b << 17u64)
+    r.state = c
+    c
+}
+
+/// Uniform f32 in [0, 1).
+pub fn Rng.uniform(mut r: Rng) -> f32 {
+    let x: u64 = r.next_u64()
+    (x >> 40u64).to_f32() / 16777216.0
+}
+
+/// Sampling parameters: temperature 0 = greedy; top_k 0 = disabled; top_p 1 = disabled.
+@derive(Copy)
+pub struct SampleParams {
+    pub temperature: f32,
+    pub top_k: u64,
+    pub top_p: f32,
+    pub rep_penalty: f32,
+    pub seed: u64,
+}
+
+pub fn SampleParams.greedy() -> SampleParams {
+    SampleParams { temperature: 0.0, top_k: 0u64, top_p: 1.0, rep_penalty: 1.0, seed: 0u64 }
+}
+
+fn cmp_logits(logits: [f32], ia: u32, ib: u32) -> Ordering {
+    let a: f32 = logits[ia.to_u64()]
+    let b: f32 = logits[ib.to_u64()]
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// Samples one token id from `logits` applying repetition penalty over `recent`, temperature,
+/// top-k and top-p. Deterministic for a given `rng` state.
+pub fn sample(p: SampleParams, logits: [f32], recent: [u32], mut rng: Rng) -> u32 {
+    let n: u64 = logits.len
+    if n == 0u64 { return 0u32 }
+    let work: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { work.push(logits[i]) }
+    // Repetition penalty on the most recent tokens (skips ids out of range).
+    if p.rep_penalty != 1.0 && p.rep_penalty > 0.0 {
+        for tok in recent {
+            let id: u64 = tok.to_u64()
+            if id < n {
+                let v: f32 = work[id]
+                if v > 0.0 { work[id] = v / p.rep_penalty } else { work[id] = v * p.rep_penalty }
+            }
+        }
+    }
+    if p.temperature <= 0.0 {
+        return argmax(work.view_of())
+    }
+    let inv_t: f32 = 1.0 / p.temperature
+    // Order ids by penalised logit descending.
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    let wv: [f32] = work.view_of()
+    std.slice.sort_by(mut order.view_of_mut(), |a: u32, b: u32| cmp_logits(wv, a, b))
+    let keep: u64 = if p.top_k > 0u64 && p.top_k < n { p.top_k } else { n }
+    // Nucleus: keep the smallest prefix whose cumulative probability >= top_p.
+    if p.top_p > 0.0 && p.top_p < 1.0 {
+        let maxv: f32 = work[order[0].to_u64()] * inv_t
+        loop (i0: u64 = 1u64) {
+            if i0 >= keep { break }
+            let v: f32 = work[order[i0].to_u64()] * inv_t
+            if v > maxv { maxv = v }
+            continue(i0 + 1u64)
+        }
+        let total: f32 = 0.0
+        let probs: Vec<f32> = Vec.with_capacity<f32>(keep)
+        for i in 0..keep {
+            let e: f32 = std.f32.exp(work[order[i].to_u64()] * inv_t - maxv)
+            probs.push(e)
+            total += e
+        }
+        let cum: f32 = 0.0
+        let cut: u64 = keep
+        for i in 0..keep {
+            cum += probs[i] / total
+            if cum >= p.top_p { cut = i + 1u64; break }
+        }
+        keep = cut
+    }
+    // Softmax over the kept prefix (recompute with max for stability).
+    let maxv: f32 = work[order[0].to_u64()] * inv_t
+    for i in 0..keep {
+        let v: f32 = work[order[i].to_u64()] * inv_t
+        if v > maxv { maxv = v }
+    }
+    let total: f32 = 0.0
+    let probs: Vec<f32> = Vec.with_capacity<f32>(keep)
+    for i in 0..keep {
+        let e: f32 = std.f32.exp(work[order[i].to_u64()] * inv_t - maxv)
+        probs.push(e)
+        total += e
+    }
+    let target: f32 = rng.uniform() * total
+    let acc: f32 = 0.0
+    for i in 0..keep {
+        acc += probs[i]
+        if target <= acc {
+            return order[i]
+        }
+    }
+    order[keep - 1u64]
+}
+
+test "greedy sampling returns the argmax deterministically" {
+    let logits: Vec<f32> = [-1.0, 0.2, 3.5, 0.1]
+    let recent: Vec<u32> = []
+    let r: Rng = Rng.seed(7u64)
+    assert sample(SampleParams.greedy(), logits.view_of(), recent.view_of(), mut r) == 2u32
+    let r2: Rng = Rng.seed(7u64)
+    assert sample(SampleParams.greedy(), logits.view_of(), recent.view_of(), mut r2) == 2u32
+}
+
+test "top_k 1 equals greedy even with temperature" {
+    let logits: Vec<f32> = [0.5, 2.0, 1.0, -3.0]
+    let recent: Vec<u32> = []
+    let p: SampleParams = SampleParams { temperature: 0.8, top_k: 1u64, top_p: 1.0, rep_penalty: 1.0, seed: 3u64 }
+    for s in 0..20u64 {
+        let r: Rng = Rng.seed(s + 1u64)
+        assert sample(p, logits.view_of(), recent.view_of(), mut r) == 1u32
+    }
+}
+
+test "seeded temperature sampling is reproducible and in range" {
+    let logits: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let recent: Vec<u32> = []
+    let p: SampleParams = SampleParams { temperature: 1.0, top_k: 8u64, top_p: 0.9, rep_penalty: 1.0, seed: 11u64 }
+    let a: Rng = Rng.seed(11u64)
+    let b: Rng = Rng.seed(11u64)
+    for _ in 0..50u64 {
+        let x: u32 = sample(p, logits.view_of(), recent.view_of(), mut a)
+        let y: u32 = sample(p, logits.view_of(), recent.view_of(), mut b)
+        assert x == y
+        assert x < 8u32
+    }
+}
+
+test "repetition penalty discourages the repeated token" {
+    let logits: Vec<f32> = [2.0, 1.9]
+    let recent: Vec<u32> = [0u32, 0u32, 0u32]
+    let p: SampleParams = SampleParams { temperature: 0.0, top_k: 0u64, top_p: 1.0, rep_penalty: 3.0, seed: 1u64 }
+    let r: Rng = Rng.seed(1u64)
+    // 2.0 / 3.0 = 0.667 < 1.9 -> token 1 wins.
+    assert sample(p, logits.view_of(), recent.view_of(), mut r) == 1u32
+}
+
+test "rng is deterministic and uniform stays in [0,1)" {
+    let a: Rng = Rng.seed(42u64)
+    let b: Rng = Rng.seed(42u64)
+    for _ in 0..100u64 {
+        let x: u64 = a.next_u64()
+        let y: u64 = b.next_u64()
+        assert x == y
+        let u: f32 = a.uniform()
+        let v: f32 = b.uniform()
+        assert u == v
+        assert u >= 0.0 && u < 1.0
+    }
+}

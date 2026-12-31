@@ -1,0 +1,103 @@
+namespace bloodinfer
+
+/// One chat message for the ChatML template.
+pub struct Msg {
+    pub role: str,
+    pub content: str,
+}
+
+/// Qwen2.5-Instruct default system prompt used when the caller sends no system message.
+pub const DEFAULT_SYSTEM: str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+/// Builds the ChatML prompt for `messages`, ending with the assistant header
+/// `<|im_start|>assistant\n`. A system message is prepended when the list has none.
+pub fn chatml(messages: Vec<Msg>) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(512u64)
+    let has_sys: bool = messages.len() > 0u64 && std.text.cmp(messages[0].role, "system") == .Equal
+    if !has_sys {
+        b.push_str("<|im_start|>system\n")
+        b.push_str(DEFAULT_SYSTEM)
+        b.push_str("<|im_end|>\n")
+    }
+    for m in messages {
+        b.push_str("<|im_start|>")
+        b.push_str(m.role)
+        b.push_str("\n")
+        b.push_str(m.content)
+        b.push_str("<|im_end|>\n")
+    }
+    b.push_str("<|im_start|>assistant\n")
+    b.finish()
+}
+
+/// Incremental generation loop state over one KV-cached session.
+pub struct Gen {
+    s: Session,
+    rng: Rng,
+    recent: Vec<u32>,
+    pub count: u64,
+    max_new: u64,
+    eos: u32,
+    done: bool,
+    params: SampleParams,
+}
+
+/// Prefills `prompt` into a fresh KV cache and prepares sampling.
+pub fn Gen.begin(m: Model, prompt: Vec<u32>, params: SampleParams, max_new: u64, ctx: u64) -> Gen {
+    let s: Session = Session.new(m, ctx)
+    let recent: Vec<u32> = Vec.new<u32>()
+    let cap: u64 = if ctx > 2u64 { ctx - 1u64 } else { 1u64 }
+    let n: u64 = prompt.len()
+    let start: u64 = if n > cap { n - cap } else { 0u64 }
+    for i in start..n {
+        if !s.step(m, prompt[i]) { break }
+    }
+    // Seed repetition context with the tail of the prompt (up to 32 ids).
+    let from: u64 = if n > 32u64 { n - 32u64 } else { 0u64 }
+    for i in from..n {
+        recent.push(prompt[i])
+    }
+    Gen { s, rng: Rng.seed(params.seed), recent, count: 0u64, max_new, eos: m.eos, done: false, params }
+}
+
+/// Samples the next token and advances the KV cache. Returns `None` at max_new or eos.
+pub fn Gen.next(mut g: Gen, m: Model) -> Option<u32> {
+    if g.done || g.count >= g.max_new { return .None }
+    let id: u32 = sample(g.params, g.s.logits.view_of(), g.recent.view_of(), mut g.rng)
+    if id == g.eos {
+        g.done = true
+        return .None
+    }
+    g.recent.push(id)
+    if g.recent.len() > 64u64 {
+        let _ = g.recent.try_remove(0u64)
+    }
+    g.count += 1u64
+    if g.count < g.max_new {
+        if !g.s.step(m, id) {
+            g.done = true
+        }
+    }
+    g.done = g.done || g.count >= g.max_new
+    .Some(id)
+}
+
+test "chatml template matches the Qwen2.5-Instruct format" {
+    let msgs: Vec<Msg> = [
+        Msg { role: "user".clone(), content: "Name three fruits.".clone() },
+    ]
+    let p: str = chatml(msgs)
+    assert p == "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nName three fruits.<|im_end|>\n<|im_start|>assistant\n"
+}
+
+test "chatml uses a caller system message and multiple turns" {
+    let msgs: Vec<Msg> = [
+        Msg { role: "system".clone(), content: "Be brief.".clone() },
+        Msg { role: "user".clone(), content: "Hi".clone() },
+        Msg { role: "assistant".clone(), content: "Hello!".clone() },
+        Msg { role: "user".clone(), content: "Bye".clone() },
+    ]
+    let p: str = chatml(msgs)
+    assert p == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+    assert !p.starts_with("<|im_start|>system\nYou are Qwen")
+}

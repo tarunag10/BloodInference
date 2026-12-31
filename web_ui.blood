@@ -1,0 +1,169 @@
+namespace bloodinfer
+
+/// Inline dark chat UI served at `/`. Plain HTML/CSS/JS, no CDN, no build step.
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodInference</title>
+<style>
+  :root { --bg:#0d0f13; --panel:#15181f; --line:#262b36; --fg:#e7eaf0; --muted:#8b93a5; --accent:#e05252; --accent2:#5b8def; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); background:#11141a; }
+  header h1 { font-size:17px; margin:0; letter-spacing:.2px; }
+  header .dot { width:8px; height:8px; border-radius:50%; background:#3fb950; }
+  header .sub { color:var(--muted); font-size:12px; }
+  header .spacer { flex:1; }
+  select, input, button, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  select { max-width:260px; }
+  main { max-width:860px; margin:0 auto; padding:18px 16px 120px; }
+  #log { display:flex; flex-direction:column; gap:12px; }
+  .msg { padding:12px 14px; border-radius:12px; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; }
+  .msg.user { background:#1a1e27; border-color:#2c3342; align-self:flex-end; max-width:85%; }
+  .msg.assistant { background:var(--panel); border-color:#2a3040; }
+  .msg .role { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin-bottom:4px; }
+  .msg.assistant.streaming .body::after { content:"▌"; color:var(--accent2); animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+  footer { position:fixed; left:0; right:0; bottom:0; background:#11141a; border-top:1px solid var(--line); padding:12px 16px; }
+  .composer { max-width:860px; margin:0 auto; display:flex; gap:8px; align-items:flex-end; }
+  textarea { flex:1; min-height:44px; max-height:160px; resize:vertical; }
+  .controls { max-width:860px; margin:8px auto 0; display:flex; gap:12px; align-items:center; color:var(--muted); font-size:12px; flex-wrap:wrap; }
+  .controls input[type=number] { width:70px; padding:4px 6px; }
+  button { background:var(--accent); border-color:var(--accent); font-weight:600; cursor:pointer; padding:10px 18px; }
+  button:disabled { opacity:.55; cursor:default; }
+  button.ghost { background:transparent; border-color:var(--line); color:var(--muted); font-weight:500; padding:6px 10px; }
+  #status { color:var(--muted); font-size:12px; }
+  #debug { color:#6f7789; font-size:11px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot"></span>
+  <h1>BloodInference</h1>
+  <span class="sub">GGUF &middot; Q4_0/Q8_0 &middot; native Blood</span>
+  <span class="spacer"></span>
+  <select id="model" title="model"></select>
+</header>
+<main><div id="log"></div></main>
+<footer>
+  <div class="composer">
+    <textarea id="input" placeholder="Ask something&hellip; (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="send">Send</button>
+  </div>
+  <div class="controls">
+    <label>temp <input id="temp" type="number" step="0.05" min="0" max="2" value="0.7"></label>
+    <label>max tokens <input id="max" type="number" step="8" min="1" max="512" value="128"></label>
+    <button id="clear" class="ghost" type="button">Clear</button>
+    <span id="status"></span>
+    <span id="debug"></span>
+  </div>
+</footer>
+<script>
+const log = document.getElementById('log');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const statusEl = document.getElementById('status');
+const debugEl = document.getElementById('debug');
+const modelSel = document.getElementById('model');
+let history = [];
+let busy = false;
+
+function addMsg(role, text) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + role;
+  const r = document.createElement('div'); r.className = 'role'; r.textContent = role;
+  const b = document.createElement('div'); b.className = 'body'; b.textContent = text;
+  el.appendChild(r); el.appendChild(b);
+  log.appendChild(el);
+  window.scrollTo({ top: document.body.scrollHeight });
+  return { el, body: b };
+}
+
+async function loadModels() {
+  try {
+    const res = await fetch('/api/models');
+    const data = await res.json();
+    const models = data.models || [];
+    for (const m of models) {
+      const o = document.createElement('option');
+      o.value = m.id; o.textContent = m.id + '  (' + m.layers + 'L, ' + m.vocab + ' vocab)';
+      modelSel.appendChild(o);
+    }
+    if (models.length) modelSel.value = models[0].id;
+  } catch (e) { statusEl.textContent = 'models: ' + e; }
+}
+
+async function send() {
+  if (busy) return;
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMsg('user', text);
+  history.push({ role: 'user', content: text });
+  const out = addMsg('assistant', '');
+  out.el.classList.add('streaming');
+  busy = true; sendBtn.disabled = true;
+  statusEl.textContent = 'generating\u2026'; debugEl.textContent = '';
+  const t0 = performance.now();
+  let got = 0;
+  try {
+    const body = {
+      model: modelSel.value,
+      messages: history,
+      max_tokens: parseInt(document.getElementById('max').value, 10) || 128,
+      temperature: parseFloat(document.getElementById('temp').value)
+    };
+    const res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    if (!res.ok || !res.body) {
+      out.body.textContent = await res.text();
+      throw new Error('HTTP ' + res.status);
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let acc = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        for (const line of raw.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          let ev; try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
+          if (ev.token !== undefined) {
+            acc += ev.token; got++; out.body.textContent = acc;
+            window.scrollTo({ top: document.body.scrollHeight });
+          }
+          if (ev.done) {
+            if (ev.text !== undefined) out.body.textContent = ev.text;
+            statusEl.textContent = ev.tokens + ' tokens \u00b7 ' + ev.tok_s.toFixed(2) + ' tok/s \u00b7 ' + ev.ms.toFixed(0) + ' ms';
+            debugEl.textContent = 'prompt=' + ev.prompt_tokens + ' ctx=' + ev.ctx + ' prefill=' + ev.prefill_ms.toFixed(0) + 'ms';
+          }
+        }
+      }
+    }
+    history.push({ role: 'assistant', content: out.body.textContent });
+  } catch (e) {
+    statusEl.textContent = 'error: ' + e.message;
+  } finally {
+    out.el.classList.remove('streaming');
+    busy = false; sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+sendBtn.addEventListener('click', send);
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+document.getElementById('clear').addEventListener('click', () => { history = []; log.innerHTML = ''; statusEl.textContent = ''; debugEl.textContent = ''; });
+loadModels();
+fetch('/api/health').then(r => r.json()).then(h => { statusEl.textContent = h.ok ? 'ready \u00b7 ' + h.model : 'unhealthy'; }).catch(() => {});
+</script>
+</body>
+</html>
+"###
