@@ -1,0 +1,63 @@
+namespace bloodinfer
+
+@derive(std.Json)
+struct Expected {
+    prompt: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+}
+
+priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..a.len {
+        let d: f32 = a[i] - b[i]
+        let ad: f32 = if d < 0.0 { 0.0 - d } else { d }
+        if ad > m { m = ad }
+    }
+    m
+}
+
+/// The correctness anchor: Blood forward logits match the numpy oracle (bench/tiny_oracle.py)
+/// for every prompt position within 1e-4.
+test "tiny model logits match numpy oracle within 1e-4" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        let txt: str = std.sys.Fs.read_text("bench/tiny_expected.json") catch { _ => { assert false; return } }
+        let exp: Expected = std.json.decode<Expected>(txt) catch { _ => { assert false; return } }
+        assert exp.prompt.len() == 4u64
+        assert exp.logits.len() == 4u64
+        let s: Session = Session.new(m, 32u64)
+        let worst: f32 = 0.0
+        for i in 0..exp.prompt.len() {
+            let ok: bool = s.step(m, exp.prompt[i])
+            assert ok
+            let d: f32 = max_abs_diff(s.logits.view_of(), exp.logits[i].view_of())
+            if d > worst { worst = d }
+            assert d <= 0.0001
+        }
+        assert worst <= 0.0001
+        // greedy argmax for the last position matches the oracle's `next`
+        let guess: u32 = argmax(s.logits.view_of())
+        assert guess == 28u32
+    }
+}
+
+/// KV-cache correctness: incremental logits with the cache equal a fresh forward per prefix.
+test "kv cache reuse equals fresh forward for a 3-token prompt" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        let ids: Vec<u32> = [3u32, 7u32, 11u32]
+        let cached: Session = Session.new(m, 16u64)
+        let _ = cached.step(m, ids[0])
+        let _ = cached.step(m, ids[1])
+        let _ = cached.step(m, ids[2])
+        let got: Vec<f32> = cached.logits.clone()
+        let fresh: Session = Session.new(m, 16u64)
+        for i in 0..ids.len() { let _ = fresh.step(m, ids[i]) }
+        let d: f32 = max_abs_diff(got.view_of(), fresh.logits.view_of())
+        assert d <= 0.00001
+        // and the next token predicted with cache equals one more fresh step
+        let _ = cached.step(m, argmax(got.view_of()))
+        let _ = fresh.step(m, argmax(got.view_of()))
+        assert max_abs_diff(cached.logits.view_of(), fresh.logits.view_of()) <= 0.00001
+    }
+}

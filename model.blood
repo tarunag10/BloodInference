@@ -1,0 +1,236 @@
+namespace bloodinfer
+
+/// A typed view of one weight matrix: absolute byte offset into the model buffer, row/column
+/// shape, ggml quantisation type, and bytes per row. Rows are output features (row-major).
+@derive(Copy)
+pub struct TensorRef {
+    pub off: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub qtype: u32,
+    pub row_bytes: u64,
+}
+
+/// Per-layer weight views for one transformer block.
+@derive(Copy)
+pub struct Layer {
+    pub attn_norm: TensorRef,
+    pub wq: TensorRef,
+    pub bq: Option<TensorRef>,
+    pub wk: TensorRef,
+    pub bk: Option<TensorRef>,
+    pub wv: TensorRef,
+    pub bv: Option<TensorRef>,
+    pub wo: TensorRef,
+    pub ffn_norm: TensorRef,
+    pub wgate: TensorRef,
+    pub wup: TensorRef,
+    pub wdown: TensorRef,
+}
+
+/// A loaded GGUF model: file bytes, validated metadata, weight views, tokenizer.
+pub struct Model {
+    buf: std.bytes.Bytes,
+    pub info: gguf.Info,
+    pub arch: str,
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_ff: u64,
+    pub rms_eps: f32,
+    pub rope_base: f32,
+    pub vocab: u64,
+    pub bos: u32,
+    pub eos: u32,
+    pub tok: Tokenizer,
+    pub embd: TensorRef,
+    pub out_norm: TensorRef,
+    pub out_w: TensorRef,
+    pub layers: Vec<Layer>,
+    pub tensor_count: u64,
+    pub load_truncated: bool,
+}
+
+priv fn kv_u64(buf: [u8], key: str, fallback: u64) -> u64 {
+    if gguf.get_u32(buf, key) is .Some(v) { return v.to_u64() }
+    if gguf.get_u64(buf, key) is .Some(v) { return v }
+    fallback
+}
+
+priv fn kv_f32(buf: [u8], key: str, fallback: f32) -> f32 {
+    if gguf.get_f32(buf, key) is .Some(v) { return v }
+    fallback
+}
+
+/// Reads a GGUF string array KV into owned strings.
+pub fn read_str_array(buf: [u8], key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if gguf.get_array_info(buf, key) is .Some(ai) {
+        if ai.elem_type == .String {
+            let at: u64 = ai.data_offset
+            for _ in 0..ai.count {
+                match gguf.read_str_span(buf, at, gguf.MAX_STR_LEN) {
+                    .Some(sr) => {
+                        if sr.span.to_str(buf) is .Some(s) { out.push(s) }
+                        at = sr.next
+                    },
+                    .None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tref(buf: [u8], info: gguf.Info, name: str) -> Option<TensorRef> {
+    let .Some(t) = gguf.find_tensor(buf, info, name) else { return .None }
+    let .Some(layout) = gguf.block_layout(t.elem_type) else { return .None }
+    let .Some(sp) = gguf.tensor_data_span(info, t) else { return .None }
+    let cols: u64 = t.dims[0]
+    let rows: u64 = t.dims[1]
+    let blocks: u64 = cols / layout.elements
+    .Some(TensorRef { off: sp.offset, rows, cols, qtype: t.elem_type, row_bytes: blocks * layout.bytes })
+}
+
+priv fn tref_shape(buf: [u8], info: gguf.Info, name: str, rows: u64, cols: u64) -> Option<TensorRef> {
+    match tref(buf, info, name) {
+        .Some(t) => {
+            if t.rows == rows && t.cols == cols { .Some(t) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+priv fn expect_t(buf: [u8], info: gguf.Info, name: str, rows: u64, cols: u64) -> TensorRef fails { std.Malformed } {
+    match tref_shape(buf, info, name, rows, cols) {
+        .Some(t) => t,
+        .None => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn expect_t_cols(buf: [u8], info: gguf.Info, name: str, cols: u64) -> TensorRef fails { std.Malformed } {
+    match tref(buf, info, name) {
+        .Some(t) => if t.cols == cols { t } else { fail std.Malformed { at: 0 } },
+        .None => fail std.Malformed { at: 0 },
+    }
+}
+
+/// Loads and validates a GGUF model from `path`.
+pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let buf: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 3_000_000_000u64)?
+    let bytes: [u8] = buf.view_of()
+    let info: gguf.Info = gguf.inspect_strict(bytes, bytes.len)
+    if info.status != .Ok { fail std.Malformed { at: 0 } }
+    let arch: str = match info.arch {
+        .Some(sp) => match sp.to_str(bytes) {
+            .Some(s) => s,
+            .None => fail std.Malformed { at: 0 },
+        },
+        .None => "qwen2".clone(),
+    }
+    let n_layer: u64 = kv_u64(bytes, "${arch}.block_count", 0u64)
+    let n_embd: u64 = kv_u64(bytes, "${arch}.embedding_length", 0u64)
+    let n_head: u64 = kv_u64(bytes, "${arch}.attention.head_count", 0u64)
+    let n_head_kv: u64 = kv_u64(bytes, "${arch}.attention.head_count_kv", n_head)
+    let n_ff: u64 = kv_u64(bytes, "${arch}.feed_forward_length", 0u64)
+    let rms_eps: f32 = kv_f32(bytes, "${arch}.attention.layer_norm_rms_epsilon", 1e-5)
+    let rope_base: f32 = kv_f32(bytes, "${arch}.rope.freq_base", 10000.0)
+    if n_layer == 0u64 || n_embd == 0u64 || n_head == 0u64 || n_ff == 0u64 || n_head_kv == 0u64 {
+        fail std.Malformed { at: 0 }
+    }
+    if n_embd % n_head != 0u64 || n_head % n_head_kv != 0u64 { fail std.Malformed { at: 0 } }
+    let head_dim: u64 = n_embd / n_head
+    let kv_dim: u64 = n_head_kv * head_dim
+    let embd: TensorRef = expect_t_cols(bytes, info, "token_embd.weight", n_embd)?
+    let vocab: u64 = embd.rows
+    let out_norm: TensorRef = expect_t(bytes, info, "output_norm.weight", 1u64, n_embd)?
+    let out_w: TensorRef = match tref_shape(bytes, info, "output.weight", vocab, n_embd) {
+        .Some(t) => t,
+        .None => embd,
+    }
+    let layers: Vec<Layer> = Vec.with_capacity<Layer>(n_layer)
+    for l in 0..n_layer {
+        let p: str = "blk.${l}"
+        let attn_norm: TensorRef = expect_t(bytes, info, "${p}.attn_norm.weight", 1u64, n_embd)?
+        let wq: TensorRef = expect_t(bytes, info, "${p}.attn_q.weight", n_embd, n_embd)?
+        let wk: TensorRef = expect_t(bytes, info, "${p}.attn_k.weight", kv_dim, n_embd)?
+        let wv: TensorRef = expect_t(bytes, info, "${p}.attn_v.weight", kv_dim, n_embd)?
+        let wo: TensorRef = expect_t(bytes, info, "${p}.attn_output.weight", n_embd, n_embd)?
+        let ffn_norm: TensorRef = expect_t(bytes, info, "${p}.ffn_norm.weight", 1u64, n_embd)?
+        let wgate: TensorRef = expect_t(bytes, info, "${p}.ffn_gate.weight", n_ff, n_embd)?
+        let wup: TensorRef = expect_t(bytes, info, "${p}.ffn_up.weight", n_ff, n_embd)?
+        let wdown: TensorRef = expect_t(bytes, info, "${p}.ffn_down.weight", n_embd, n_ff)?
+        let bq: Option<TensorRef> = tref_shape(bytes, info, "${p}.attn_q.bias", 1u64, n_embd)
+        let bk: Option<TensorRef> = tref_shape(bytes, info, "${p}.attn_k.bias", 1u64, kv_dim)
+        let bv: Option<TensorRef> = tref_shape(bytes, info, "${p}.attn_v.bias", 1u64, kv_dim)
+        layers.push(Layer { attn_norm, wq, bq, wk, bk, wv, bv, wo, ffn_norm, wgate, wup, wdown })
+    }
+    // Tokenizer from GGUF metadata.
+    let tokens: Vec<str> = read_str_array(bytes, "tokenizer.ggml.tokens")
+    let merges_raw: Vec<str> = read_str_array(bytes, "tokenizer.ggml.merges")
+    if tokens.len() == 0u64 { fail std.Malformed { at: 0 } }
+    let specs: Vec<str> = Vec.with_capacity<str>(3u64)
+    specs.push("<|im_start|>".clone())
+    specs.push("<|im_end|>".clone())
+    specs.push("<|endoftext|>".clone())
+    let tok: Tokenizer = Tokenizer.new(move tokens, move merges_raw, move specs)
+    let tcount: u64 = info.tensor_count
+    let bos: u32 = kv_u64(bytes, "tokenizer.ggml.bos_token_id", 0u64).to_u32()
+    let eos: u32 = kv_u64(bytes, "tokenizer.ggml.eos_token_id", 0u64).to_u32()
+    Model {
+        buf,
+        info,
+        arch,
+        n_layer,
+        n_embd,
+        n_head,
+        n_head_kv,
+        head_dim,
+        n_ff,
+        rms_eps,
+        rope_base,
+        vocab,
+        bos,
+        eos,
+        tok,
+        embd,
+        out_norm,
+        out_w,
+        layers,
+        tensor_count: tcount,
+        load_truncated: false,
+    }
+}
+
+/// Raw model buffer bytes (weights are read in place from this).
+pub fn Model.bytes(m: Model) -> [u8] {
+    m.buf.view_of()
+}
+
+/// Total tensor count in the file.
+pub fn Model.tensor_count(m: Model) -> u64 {
+    m.tensor_count
+}
+
+test "model loader validates metadata from the tiny fixture when present" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => return }
+    assert m.arch == "qwen2"
+    assert m.n_layer == 2u64
+    assert m.n_embd == 16u64
+    assert m.n_head == 2u64
+    assert m.n_head_kv == 1u64
+    assert m.head_dim == 8u64
+    assert m.n_ff == 32u64
+    assert m.vocab == 32u64
+    assert m.layers.len() == 2u64
+    assert m.layers[0].wq.rows == 16u64 && m.layers[0].wq.cols == 16u64
+    assert m.layers[0].bq is .Some(_)
+    assert m.layers[0].wv.rows == 8u64
+    assert m.layers[0].wdown.rows == 16u64 && m.layers[0].wdown.cols == 32u64
+    assert m.tok.len() == 32u64
+    assert m.tok.encode("abc").len() == 3u64
+    }
+}

@@ -1,0 +1,507 @@
+namespace bloodinfer
+
+/// One BPE merge rule: `key = (a << 32) | b` for token ids `a`, `b`; `result` is the id of the
+/// merged token and `rank` its position in the merge list (lower merges first).
+@derive(Copy)
+pub struct Merge {
+    pub key: u64,
+    pub rank: u32,
+    pub result: u32,
+}
+
+/// Literal special token (e.g. `<|im_start|>`) emitted as one id without BPE.
+pub struct Special {
+    pub text: str,
+    pub id: u32,
+}
+
+priv struct Piece {
+    a: u64,
+    b: u64,
+}
+
+/// GPT-2 byte-level BPE tokenizer built from the GGUF `tokens`/`merges` arrays.
+/// Pure (no effects); all lookups are binary searches over sorted id tables.
+pub struct Tokenizer {
+    tokens: Vec<str>,
+    sorted: Vec<u32>,
+    merges: Vec<Merge>,
+    pub specials: Vec<Special>,
+}
+
+/// The printable-byte ranges of GPT-2's `bytes_to_unicode` table.
+fn printable_byte(b: u8) -> bool {
+    let n: u64 = b.to_u64()
+    (n >= 33u64 && n <= 126u64) || (n >= 161u64 && n <= 172u64) || (n >= 174u64 && n <= 255u64)
+}
+
+/// Unicode scalar GPT-2 maps byte `b` to (`bytes_to_unicode`).
+pub fn b2u_scalar(b: u8) -> u32 {
+    if printable_byte(b) { return b.to_u32() }
+    let rank: u32 = 0
+    loop (k: u64 = 0) {
+        if k >= b.to_u64() { break }
+        if !printable_byte(k.to_u8()) { rank += 1 }
+        continue(k + 1)
+    }
+    256u32 + rank
+}
+
+/// Inverse of [[b2u_scalar]]: the byte a unicode scalar stands for (0 when out of range).
+pub fn u2b_scalar(c: u32) -> u8 {
+    if c < 256u32 { return c.to_u8() }
+    let want: u32 = c - 256u32
+    let rank: u32 = 0
+    loop (k: u64 = 0) {
+        if k >= 256u64 { break }
+        let b: u8 = k.to_u8()
+        if !printable_byte(b) {
+            if rank == want { return b }
+            rank += 1
+        }
+        continue(k + 1)
+    }
+    0u8
+}
+
+/// Encodes unicode scalar `c` as UTF-8 and appends it to `out`.
+pub fn push_utf8_scalar(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 {
+        out.push(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push((0xC0u32 | (c >> 6)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push((0xE0u32 | (c >> 12)).to_u8())
+        out.push((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (c >> 18)).to_u8())
+        out.push((0x80u32 | ((c >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((c >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Length in bytes of the UTF-8 sequence starting with `b0` (1..4).
+priv fn utf8_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 { 1u64 }
+    else if (b0 & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (b0 & 0xF0u8) == 0xE0u8 { 3u64 }
+    else { 4u64 }
+}
+
+/// Decodes a UTF-8 scalar at byte offset `at`; returns `(scalar, byte_len)`.
+pub fn scalar_at(text: str, at: u64) -> (u32, u64) {
+    let b0: u8 = text.byte(at)
+    let l: u64 = utf8_len(b0)
+    let n: u64 = text.len
+    if l == 1u64 || at + l > n { return (b0.to_u32(), 1u64) }
+    if l == 2u64 {
+        let b1: u8 = text.byte(at + 1u64)
+        return ((((b0 & 0x1Fu8).to_u32()) << 6) | ((b1 & 0x3Fu8).to_u32()), 2u64)
+    }
+    if l == 3u64 {
+        let b1: u8 = text.byte(at + 1u64)
+        let b2: u8 = text.byte(at + 2u64)
+        ((((b0 & 0x0Fu8).to_u32()) << 12) | (((b1 & 0x3Fu8).to_u32()) << 6) | ((b2 & 0x3Fu8).to_u32()), 3u64)
+    } else {
+        let b1: u8 = text.byte(at + 1u64)
+        let b2: u8 = text.byte(at + 2u64)
+        let b3: u8 = text.byte(at + 3u64)
+        ((((b0 & 0x07u8).to_u32()) << 18) | (((b1 & 0x3Fu8).to_u32()) << 12) | (((b2 & 0x3Fu8).to_u32()) << 6) | ((b3 & 0x3Fu8).to_u32()), 4u64)
+    }
+}
+
+priv fn is_ws_scalar(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+}
+
+priv fn is_letter_scalar(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c >= 128u32
+}
+
+priv fn is_digit_scalar(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+/// Character class: 0 = other, 1 = whitespace, 2 = letter, 3 = digit.
+priv fn class_of(text: str, at: u64) -> u32 {
+    let (c, _l) = scalar_at(text, at)
+    if is_ws_scalar(c) { 1u32 }
+    else if is_letter_scalar(c) { 2u32 }
+    else if is_digit_scalar(c) { 3u32 }
+    else { 0u32 }
+}
+
+/// Simplified GPT-2 pre-tokenizer: split at contractions, letter runs, digit runs, punctuation
+/// runs and whitespace, keeping one optional leading space attached to the next run.
+priv fn pretokenize(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.new<Piece>()
+    let n: u64 = text.len
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let (c, clen) = scalar_at(text, i)
+        // Contractions: 's 't 're 've 'm 'll 'd (ASCII case-insensitive).
+        if c == 39u32 && i + 1u64 < n {
+            let hit: u64 = contraction_len(text, i + 1u64)
+            if hit > 0u64 {
+                out.push(Piece { a: i, b: i + 1u64 + hit })
+                i = i + 1u64 + hit
+                continue
+            }
+        }
+        // Optional single leading space attached to a following non-space run.
+        if c == 32u32 && i + 1u64 < n && class_of(text, i + 1u64) != 1u32 {
+            let cls: u32 = class_of(text, i + 1u64)
+            let (_, l1) = scalar_at(text, i + 1u64)
+            let j: u64 = i + 1u64 + l1
+            let end: u64 = run_end(text, j, n, cls)
+            out.push(Piece { a: i, b: end })
+            i = end
+            continue
+        }
+        let cls: u32 = class_of(text, i)
+        if cls != 1u32 {
+            let end: u64 = run_end(text, i + clen, n, cls)
+            out.push(Piece { a: i, b: end })
+            i = end
+            continue
+        }
+        // Whitespace run: leave one trailing space for the next piece's leading space.
+        let j: u64 = run_end(text, i + clen, n, 1u32)
+        let end: u64 = j
+        if j < n && text.byte(j - 1u64) == 32u8 { end = j - 1u64 }
+        if end == i { end = i + clen }
+        out.push(Piece { a: i, b: end })
+        i = end
+    }
+    out
+}
+
+/// Continuation offset past a run of characters of class `cls`, starting at `from`.
+priv fn run_end(text: str, from: u64, n: u64, cls: u32) -> u64 {
+    let j: u64 = from
+    loop {
+        if j >= n { break }
+        if class_of(text, j) != cls { break }
+        let (_, l) = scalar_at(text, j)
+        j = j + l
+    }
+    j
+}
+
+/// Length after the apostrophe of a contraction suffix at `at` (`s`, `t`, `re`, `ve`, `m`, `ll`, `d`).
+priv fn contraction_len(text: str, at: u64) -> u64 {
+    let n: u64 = text.len
+    if at >= n { return 0u64 }
+    let b0: u8 = lower_ascii(text.byte(at))
+    if b0 == 115u8 || b0 == 116u8 || b0 == 109u8 || b0 == 100u8 { return 1u64 }
+    if at + 1u64 < n {
+        let b1: u8 = lower_ascii(text.byte(at + 1u64))
+        if (b0 == 108u8 && b1 == 108u8) || (b0 == 118u8 && b1 == 101u8) || (b0 == 114u8 && b1 == 101u8) {
+            return 2u64
+        }
+    }
+    0u64
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Lexicographic comparison of `tokens[ia]` and `tokens[ib]`.
+priv fn cmp_tok(tokens: [str], ia: u32, ib: u32) -> Ordering {
+    std.text.cmp(tokens[ia.to_u64()], tokens[ib.to_u64()])
+}
+
+/// Compares token bytes `toks[id]` with `s[a..b]`: -1, 0 or 1.
+priv fn cmp_tok_bytes(toks: [str], id: u32, s: [u8], a: u64, b: u64) -> i32 {
+    let tb: [u8] = toks[id.to_u64()]
+    let tn: u64 = tb.len
+    let sn: u64 = b - a
+    let m: u64 = if tn < sn { tn } else { sn }
+    loop (k: u64 = 0) {
+        if k >= m { break }
+        if tb[k] < s[a + k] { return -1 }
+        if tb[k] > s[a + k] { return 1 }
+        continue(k + 1)
+    }
+    if tn < sn { -1 } else if tn > sn { 1 } else { 0 }
+}
+
+/// Fork-join key for a token pair.
+priv fn pair_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+/// Finds a merge rule by pair key; binary search over `merges` sorted by key.
+priv fn find_merge(merges: [Merge], key: u64) -> Option<Merge> {
+    let lo: u64 = 0
+    let hi: u64 = merges.len
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u64 = merges[mid].key
+        if k == key { return .Some(merges[mid]) }
+        if k < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn Tokenizer.new(move tokens: Vec<str>, move merges_raw: Vec<str>, move special_texts: Vec<str>) -> Tokenizer {
+    let vocab_size: u64 = tokens.len()
+    let sorted: Vec<u32> = Vec.with_capacity<u32>(vocab_size)
+    for i in 0..vocab_size { sorted.push(i.to_u32()) }
+    let toks_view: [str] = tokens.view_of()
+    std.slice.sort_by(mut sorted.view_of_mut(), |a: u32, b: u32| cmp_tok(toks_view, a, b))
+    let tok: Tokenizer = Tokenizer { tokens, sorted, merges: Vec.new<Merge>(), specials: Vec.new<Special>() }
+    // Merge table: each merge is "left right" (token strings, no spaces inside since space is Ġ).
+    let mr: Vec<Merge> = Vec.with_capacity<Merge>(merges_raw.len())
+    for m in merges_raw {
+        let sp: u64 = index_of_byte(m, 32u8)
+        if sp > 0u64 && sp + 1u64 < m.len {
+            let left: str = m[0..sp]
+            let right: str = m[sp + 1u64..m.len]
+            let ia: Option<u32> = tok.find(left)
+            let ib: Option<u32> = tok.find(right)
+            if ia is .Some(a) && ib is .Some(b) {
+                let joined: str = "${left}${right}"
+                let r: Option<u32> = tok.find(joined)
+                if r is .Some(res) {
+                    mr.push(Merge { key: pair_key(a, b), rank: mr.len().to_u32(), result: res })
+                }
+            }
+        }
+    }
+    std.slice.sort_by(mut mr.view_of_mut(), |a: Merge, b: Merge| {
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+    })
+    let spec: Vec<Special> = Vec.new<Special>()
+    for s in special_texts {
+        if tok.find(s) is .Some(id) {
+            spec.push(Special { text: s.clone(), id })
+        }
+    }
+    Tokenizer { tokens: tok.tokens, sorted: tok.sorted, merges: mr, specials: spec }
+}
+
+priv fn index_of_byte(s: str, want: u8) -> u64 {
+    let n: u64 = s.len
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == want { return i }
+        continue(i + 1)
+    }
+    n
+}
+
+/// Number of tokens in the vocabulary.
+pub fn Tokenizer.len(t: Tokenizer) -> u64 {
+    t.tokens.len()
+}
+
+/// Number of merge rules loaded.
+pub fn Tokenizer.merge_count(t: Tokenizer) -> u64 {
+    t.merges.len()
+}
+
+/// Exact token id lookup for `s` (binary search over the byte-sorted vocab).
+pub fn Tokenizer.find(t: Tokenizer, s: str) -> Option<u32> {
+    let sb: [u8] = s
+    t.find_bytes(sb, 0u64, sb.len)
+}
+
+/// Exact token id lookup for `s[a..b]`.
+pub fn Tokenizer.find_bytes(t: Tokenizer, s: [u8], a: u64, b: u64) -> Option<u32> {
+    let toks: [str] = t.tokens.view_of()
+    let lo: u64 = 0
+    let hi: u64 = t.sorted.len()
+    loop {
+        if lo >= hi { break }
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let id: u32 = t.sorted[mid]
+        let c: i32 = cmp_tok_bytes(toks, id, s, a, b)
+        if c == 0 { return .Some(id) }
+        if c < 0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// BPE-merges one pre-tokenized piece `text[a..b]` into token ids.
+priv fn bpe_piece(t: Tokenizer, text: str, a: u64, b: u64) -> Vec<u32> {
+    // Byte-level unicode string: every input byte maps to its GPT-2 alphabet scalar.
+    let us: Vec<u8> = Vec.with_capacity<u8>((b - a) * 3u64 + 4u64)
+    for i in a..b {
+        push_utf8_scalar(mut us, b2u_scalar(text.byte(i)))
+    }
+    let ustr: str = std.text.from_utf8_lossy(us.view_of())
+    let ids: Vec<u32> = Vec.new<u32>()
+    // Split the unicode string into scalars; each scalar's UTF-8 bytes are a vocab token.
+    let ub: [u8] = ustr
+    let k: u64 = 0
+    loop {
+        if k >= ub.len { break }
+        let l: u64 = utf8_len(ub[k])
+        let end: u64 = if k + l > ub.len { ub.len } else { k + l }
+        match t.find_bytes(ub, k, end) {
+            .Some(id) => ids.push(id),
+            .None => {},
+        }
+        k = end
+    }
+    let merges: [Merge] = t.merges.view_of()
+    loop {
+        if ids.len() < 2u64 { break }
+        let best_rank: u32 = 0xFFFF_FFFFu32
+        let best_key: u64 = 0
+        let best_res: u32 = 0
+        let found: bool = false
+        for i in 0..ids.len() - 1u64 {
+            let key: u64 = pair_key(ids[i], ids[i + 1u64])
+            if find_merge(merges, key) is .Some(m) {
+                if !found || m.rank < best_rank {
+                    best_rank = m.rank
+                    best_key = key
+                    best_res = m.result
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        let out: Vec<u32> = Vec.with_capacity<u32>(ids.len())
+        let i: u64 = 0
+        loop {
+            if i >= ids.len() { break }
+            if i + 1u64 < ids.len() && pair_key(ids[i], ids[i + 1u64]) == best_key {
+                out.push(best_res)
+                i = i + 2u64
+            } else {
+                out.push(ids[i])
+                i = i + 1u64
+            }
+        }
+        ids.clear()
+        for id in out { ids.push(id) }
+    }
+    ids
+}
+
+/// Encodes `text` into token ids: special tokens as literal single ids, everything else through
+/// pre-tokenization and BPE. Unknown bytes are skipped.
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let n: u64 = text.len
+    let i: u64 = 0
+    let seg: u64 = 0
+    loop {
+        if i >= n { break }
+        let hit: u64 = 0
+        let sid: u32 = 0
+        for sp in t.specials {
+            let sl: u64 = sp.text.len
+            if i + sl <= n && bytes_eq_at(text, i, sp.text) {
+                hit = sl
+                sid = sp.id
+                break
+            }
+        }
+        if hit > 0u64 {
+            if i > seg {
+                let pieces: Vec<Piece> = pretokenize(text[seg..i])
+                for p in pieces {
+                    for id in bpe_piece(t, text, seg + p.a, seg + p.b) { out.push(id) }
+                }
+            }
+            out.push(sid)
+            i = i + hit
+            seg = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if seg < n {
+        let pieces: Vec<Piece> = pretokenize(text[seg..n])
+        for p in pieces {
+            for id in bpe_piece(t, text, seg + p.a, seg + p.b) { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn bytes_eq_at(text: str, at: u64, pat: str) -> bool {
+    let n: u64 = pat.len
+    if at + n > text.len { return false }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if text.byte(at + i) != pat.byte(i) { return false }
+        continue(i + 1u64)
+    }
+    true
+}
+
+/// Raw bytes of token `id` before UTF-8 assembly (specials keep their literal text).
+pub fn Tokenizer.token_bytes(t: Tokenizer, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if id.to_u64() >= t.tokens.len() { return out }
+    let tok: str = t.tokens[id.to_u64()]
+    for sp in t.specials {
+        if std.text.cmp(sp.text, tok) == .Equal {
+            let sb: [u8] = tok
+            out.push_bytes(sb)
+            return out
+        }
+    }
+    let n: u64 = tok.len
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let (c, l) = scalar_at(tok, i)
+        out.push(u2b_scalar(c))
+        i = i + l
+    }
+    out
+}
+
+/// Decodes token ids back to text; invalid UTF-8 becomes U+FFFD.
+pub fn Tokenizer.decode(t: Tokenizer, ids: Vec<u32>) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    for id in ids {
+        let tb: Vec<u8> = t.token_bytes(id)
+        out.push_bytes(tb.view_of())
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "byte-to-unicode table round trips" {
+    for b in 0..256u64 {
+        let c: u32 = b2u_scalar(b.to_u8())
+        assert u2b_scalar(c) == b.to_u8()
+    }
+    assert b2u_scalar(32u8) == 288u32
+    assert b2u_scalar(65u8) == 65u32
+}
+
+test "bpe merges and decodes a tiny vocab" {
+    let toks: Vec<str> = ["a".clone(), "b".clone(), "c".clone(), "ab".clone(), "abc".clone(), " ".clone(), "Ġ".clone(), "Ġa".clone(), "<|s|>".clone()]
+    let merges: Vec<str> = ["a b".clone(), "ab c".clone(), "Ġ a".clone()]
+    let spec: Vec<str> = ["<|s|>".clone()]
+    let t: Tokenizer = Tokenizer.new(toks, merges, spec)
+    assert t.len() == 9u64
+    assert t.find("ab") == .Some(3u32)
+    assert t.find("zz") == .None
+    let ids: Vec<u32> = t.encode("abc ab a b")
+    // "abc" -> 4, " " token alone or merged with a as " a" -> id 7, "ab" -> 3, " "+"a"...
+    assert ids[0] == 4u32
+    assert t.decode(ids) == "abc ab a b"
+    let s: Vec<u32> = t.encode("hi<|s|>!")
+    assert s.len() == 1u64
+    assert s[0] == 8u32
+}
+
+test "empty string encodes to no ids" {
+    let t: Tokenizer = Tokenizer.new(Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+    assert t.encode("").len() == 0u64
+    assert t.decode(Vec.new<u32>()) == ""
+}

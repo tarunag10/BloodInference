@@ -1,0 +1,353 @@
+namespace bloodinfer
+
+/// Dequantises one row of `t` (row index `row`) into `out[0..t.cols]`.
+pub fn dequant_row(buf: [u8], t: TensorRef, row: u64, mut out: [f32]) {
+    let base: u64 = t.off + row * t.row_bytes
+    if t.qtype == 0u32 {
+        for i in 0..t.cols {
+            out[i] = std.f32.from_bits(std.bytes.load_u32_le(buf, base + i * 4u64))
+        }
+    } else if t.qtype == 2u32 {
+        let nb: u64 = t.cols / 32u64
+        for b in 0..nb {
+            let at: u64 = base + b * 18u64
+            let d: f32 = f16_at(buf, at)
+            let o: u64 = b * 32u64
+            for j in 0..16u64 {
+                let qb: u8 = buf[at + 2u64 + j]
+                out[o + j] = (nib(qb & 0x0Fu8)) * d
+                out[o + 16u64 + j] = (nib(qb >> 4u8)) * d
+            }
+        }
+    } else if t.qtype == 8u32 {
+        let nb: u64 = t.cols / 32u64
+        for b in 0..nb {
+            let at: u64 = base + b * 34u64
+            let d: f32 = f16_at(buf, at)
+            let o: u64 = b * 32u64
+            for j in 0..32u64 {
+                out[o + j] = i8_at(buf, at + 2u64 + j).to_f32() * d
+            }
+        }
+    }
+}
+
+/// `(q - 8)` as f32 for one Q4_0 nibble.
+@inline
+pub fn nib(q: u8) -> f32 {
+    q.to_f32() - 8.0
+}
+
+/// Reads a little-endian f16 at `at` as f32.
+@inline
+pub fn f16_at(buf: [u8], at: u64) -> f32 {
+    std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(buf, at)))
+}
+
+@inline
+pub fn i8_at(buf: [u8], at: u64) -> i8 {
+    buf[at].to_i8()
+}
+
+/// Matrix-vector product `y = W * x` dequantising W (Q4_0 / Q8_0 / F32) on the fly.
+pub fn matvec(buf: [u8], t: TensorRef, x: [f32], mut y: [f32]) {
+    let cols: u64 = t.cols
+    if t.qtype == 0u32 {
+        for r in 0..t.rows {
+            let base: u64 = t.off + r * t.row_bytes
+            let acc: f32 = 0.0
+            for c in 0..cols {
+                acc += x[c] * std.f32.from_bits(std.bytes.load_u32_le(buf, base + c * 4u64))
+            }
+            y[r] = acc
+        }
+    } else if t.qtype == 2u32 {
+        let nb: u64 = cols / 32u64
+        for r in 0..t.rows {
+            let base: u64 = t.off + r * t.row_bytes
+            let sum: f32 = 0.0
+            for b in 0..nb {
+                let at: u64 = base + b * 18u64
+                let d: f32 = f16_at(buf, at)
+                let o: u64 = b * 32u64
+                let acc: f32 = 0.0
+                for j in 0..16u64 {
+                    let qb: u8 = buf[at + 2u64 + j]
+                    acc += nib(qb & 0x0Fu8) * x[o + j] + nib(qb >> 4u8) * x[o + 16u64 + j]
+                }
+                sum += acc * d
+            }
+            y[r] = sum
+        }
+    } else if t.qtype == 8u32 {
+        let nb: u64 = cols / 32u64
+        for r in 0..t.rows {
+            let base: u64 = t.off + r * t.row_bytes
+            let sum: f32 = 0.0
+            for b in 0..nb {
+                let at: u64 = base + b * 34u64
+                let d: f32 = f16_at(buf, at)
+                let o: u64 = b * 32u64
+                let acc: f32 = 0.0
+                for j in 0..32u64 {
+                    acc += i8_at(buf, at + 2u64 + j).to_f32() * x[o + j]
+                }
+                sum += acc * d
+            }
+            y[r] = sum
+        }
+    } else {
+        for r in 0..t.rows { y[r] = 0.0 }
+    }
+}
+
+/// RMSNorm: `y = x / rms(x) * w` with `rms = sqrt(mean(x^2) + eps)`.
+pub fn rmsnorm(x: [f32], w: [f32], eps: f32, mut y: [f32]) {
+    let n: u64 = x.len
+    let sum: f32 = 0.0
+    for i in 0..n { sum += x[i] * x[i] }
+    let inv: f32 = 1.0 / std.f32.sqrt(sum / n.to_f32() + eps)
+    for i in 0..n { y[i] = x[i] * inv * w[i] }
+}
+
+/// Add an optional F32 bias vector to `y`.
+fn add_bias(buf: [u8], b: Option<TensorRef>, mut y: [f32]) {
+    if b is .Some(t) {
+        for i in 0..t.cols {
+            y[i] += std.f32.from_bits(std.bytes.load_u32_le(buf, t.off + i * 4u64))
+        }
+    }
+}
+
+/// RoPE in NeoX half-split form over `heads` heads of `v`, using cos/sin tables for `pos`.
+fn apply_rope(mut v: [f32], heads: u64, hd: u64, cos: [f32], sin: [f32]) {
+    let half: u64 = hd / 2u64
+    for h in 0..heads {
+        let o: u64 = h * hd
+        for i in 0..half {
+            let x0: f32 = v[o + i]
+            let x1: f32 = v[o + i + half]
+            let c: f32 = cos[i]
+            let s: f32 = sin[i]
+            v[o + i] = x0 * c - x1 * s
+            v[o + i + half] = x0 * s + x1 * c
+        }
+    }
+}
+
+/// KV cache + scratch buffers for one sequence at a time.
+pub struct Session {
+    pub ctx: u64,
+    pub pos: u64,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    x: Vec<f32>,
+    h: Vec<f32>,
+    q: Vec<f32>,
+    kcur: Vec<f32>,
+    vcur: Vec<f32>,
+    att: Vec<f32>,
+    o: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    scores: Vec<f32>,
+    acc: Vec<f32>,
+    cos_t: Vec<f32>,
+    sin_t: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub last_token: u32,
+}
+
+/// Allocates a KV cache for `ctx` positions and the scratch buffers for `m`.
+pub fn Session.new(m: Model, ctx: u64) -> Session {
+    let kv_dim: u64 = m.n_head_kv * m.head_dim
+    let k: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(m.n_layer)
+    let v: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(m.n_layer)
+    for _ in 0..m.n_layer {
+        k.push(Vec.filled<f32>(ctx * kv_dim, 0.0))
+        v.push(Vec.filled<f32>(ctx * kv_dim, 0.0))
+    }
+    Session {
+        ctx,
+        pos: 0u64,
+        k,
+        v,
+        x: Vec.filled<f32>(m.n_embd, 0.0),
+        h: Vec.filled<f32>(m.n_embd, 0.0),
+        q: Vec.filled<f32>(m.n_embd, 0.0),
+        kcur: Vec.filled<f32>(kv_dim, 0.0),
+        vcur: Vec.filled<f32>(kv_dim, 0.0),
+        att: Vec.filled<f32>(m.n_embd, 0.0),
+        o: Vec.filled<f32>(m.n_embd, 0.0),
+        gate: Vec.filled<f32>(m.n_ff, 0.0),
+        up: Vec.filled<f32>(m.n_ff, 0.0),
+        scores: Vec.filled<f32>(ctx, 0.0),
+        acc: Vec.filled<f32>(m.head_dim, 0.0),
+        cos_t: Vec.filled<f32>(m.head_dim / 2u64, 0.0),
+        sin_t: Vec.filled<f32>(m.head_dim / 2u64, 0.0),
+        logits: Vec.filled<f32>(m.vocab, 0.0),
+        last_token: 0u32,
+    }
+}
+
+/// Clears the KV cache so the next `step` starts a new sequence at position 0.
+pub fn Session.reset(mut s: Session) {
+    s.pos = 0u64
+}
+
+/// Runs one transformer step for `token` at `s.pos`, updating the KV cache and `s.logits`.
+/// Returns `false` when the context is full.
+pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool {
+    if s.pos >= s.ctx { return false }
+    if token.to_u64() >= m.vocab { s.last_token = token; return false }
+    let buf: [u8] = m.buf.view_of()
+    let n_embd: u64 = m.n_embd
+    let hd: u64 = m.head_dim
+    let half: u64 = hd / 2u64
+    let kv_dim: u64 = m.n_head_kv * hd
+    let pos: u64 = s.pos
+    let reps: u64 = m.n_head / m.n_head_kv
+    let inv_sqrt_hd: f32 = 1.0 / std.f32.sqrt(hd.to_f32())
+
+    // RoPE tables for this position: theta_i = pos * base^(-2i/hd).
+    let pf: f32 = pos.to_f32()
+    for i in 0..half {
+        let e: f32 = (-2.0 * i.to_f32()) / hd.to_f32()
+        let th: f32 = pf * std.f32.pow(m.rope_base, e)
+        let (sn, cs) = std.f32.sin_cos(th)
+        s.cos_t[i] = cs
+        s.sin_t[i] = sn
+    }
+
+    // 1. Token embedding gather.
+    dequant_row(buf, m.embd, token.to_u64(), mut s.x.view_of_mut())
+
+    // 2. Layers.
+    for l in 0..m.n_layer {
+        let ly: Layer = m.layers[l]
+        // attention norm
+        let wnorm: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
+        dequant_row(buf, ly.attn_norm, 0u64, mut wnorm.view_of_mut())
+        rmsnorm(s.x.view_of(), wnorm.view_of(), m.rms_eps, mut s.h.view_of_mut())
+        // q, k, v projections (+ optional Qwen2 bias)
+        matvec(buf, ly.wq, s.h.view_of(), mut s.q.view_of_mut())
+        add_bias(buf, ly.bq, mut s.q.view_of_mut())
+        matvec(buf, ly.wk, s.h.view_of(), mut s.kcur.view_of_mut())
+        add_bias(buf, ly.bk, mut s.kcur.view_of_mut())
+        matvec(buf, ly.wv, s.h.view_of(), mut s.vcur.view_of_mut())
+        add_bias(buf, ly.bv, mut s.vcur.view_of_mut())
+        // RoPE
+        apply_rope(mut s.q.view_of_mut(), m.n_head, hd, s.cos_t.view_of(), s.sin_t.view_of())
+        apply_rope(mut s.kcur.view_of_mut(), m.n_head_kv, hd, s.cos_t.view_of(), s.sin_t.view_of())
+        // append K/V to the cache for layer l
+        let koff: u64 = pos * kv_dim
+        {
+            let kk: [f32] = s.k[l].view_of_mut()
+            let vv: [f32] = s.v[l].view_of_mut()
+            for i in 0..kv_dim {
+                kk[koff + i] = s.kcur[i]
+                vv[koff + i] = s.vcur[i]
+            }
+        }
+        // causal GQA attention over cached positions 0..=pos
+        for h in 0..m.n_head {
+            let kvh: u64 = h / reps
+            let qb: u64 = h * hd
+            let mut_best: f32 = -1e30
+            for j in 0..pos + 1u64 {
+                let kb: u64 = j * kv_dim + kvh * hd
+                let ksl: [f32] = s.k[l].view_of()
+                let dot: f32 = 0.0
+                for d in 0..hd {
+                    dot += s.q[qb + d] * ksl[kb + d]
+                }
+                let sc: f32 = dot * inv_sqrt_hd
+                s.scores[j] = sc
+                if sc > mut_best { mut_best = sc }
+            }
+            let total: f32 = 0.0
+            for j in 0..pos + 1u64 {
+                let e: f32 = std.f32.exp(s.scores[j] - mut_best)
+                s.scores[j] = e
+                total += e
+            }
+            let inv_sum: f32 = 1.0 / total
+            for d in 0..hd { s.acc[d] = 0.0 }
+            for j in 0..pos + 1u64 {
+                let w: f32 = s.scores[j] * inv_sum
+                let vb: u64 = j * kv_dim + kvh * hd
+                let vsl: [f32] = s.v[l].view_of()
+                for d in 0..hd {
+                    s.acc[d] += w * vsl[vb + d]
+                }
+            }
+            for d in 0..hd {
+                s.att[qb + d] = s.acc[d]
+            }
+        }
+        matvec(buf, ly.wo, s.att.view_of(), mut s.o.view_of_mut())
+        for i in 0..n_embd { s.x[i] += s.o[i] }
+        // SwiGLU MLP
+        let wfn: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
+        dequant_row(buf, ly.ffn_norm, 0u64, mut wfn.view_of_mut())
+        rmsnorm(s.x.view_of(), wfn.view_of(), m.rms_eps, mut s.h.view_of_mut())
+        matvec(buf, ly.wgate, s.h.view_of(), mut s.gate.view_of_mut())
+        matvec(buf, ly.wup, s.h.view_of(), mut s.up.view_of_mut())
+        for i in 0..m.n_ff {
+            let g: f32 = s.gate[i]
+            let silu: f32 = g / (1.0 + std.f32.exp(-g))
+            s.gate[i] = silu * s.up[i]
+        }
+        matvec(buf, ly.wdown, s.gate.view_of(), mut s.o.view_of_mut())
+        for i in 0..n_embd { s.x[i] += s.o[i] }
+    }
+
+    // 3. Final norm + logits.
+    let wout: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
+    dequant_row(buf, m.out_norm, 0u64, mut wout.view_of_mut())
+    rmsnorm(s.x.view_of(), wout.view_of(), m.rms_eps, mut s.h.view_of_mut())
+    matvec(buf, m.out_w, s.h.view_of(), mut s.logits.view_of_mut())
+
+    s.pos = pos + 1u64
+    s.last_token = token
+    true
+}
+
+/// Greedy (argmax) index of `xs`.
+pub fn argmax(xs: [f32]) -> u32 {
+    let best: u32 = 0
+    let bv: f32 = -1e30
+    for i in 0..xs.len {
+        if xs[i] > bv {
+            bv = xs[i]
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+/// Runs `ids` through the model and returns the greedy next token after the last one.
+pub fn Session.greedy_next(mut s: Session, m: Model, ids: Vec<u32>) -> u32 {
+    for id in ids {
+        if !s.step(m, id) { break }
+    }
+    argmax(s.logits.view_of())
+}
+
+/// Token ids produced by greedy decoding for `prompt` up to `max_new` tokens (stops at eos).
+pub fn Session.generate_greedy(mut s: Session, m: Model, prompt: Vec<u32>, max_new: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let mut_next: u32 = 0
+    let n: u64 = prompt.len()
+    for i in 0..n {
+        if !s.step(m, prompt[i]) { return out }
+        mut_next = argmax(s.logits.view_of())
+    }
+    for _ in 0..max_new {
+        if mut_next == m.eos { break }
+        out.push(mut_next)
+        if !s.step(m, mut_next) { break }
+        mut_next = argmax(s.logits.view_of())
+    }
+    out
+}

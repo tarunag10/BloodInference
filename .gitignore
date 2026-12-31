@@ -1,4 +1,14 @@
+.blood/
 app
 eval_app
-desktop/desktop-app
-.blood/
+bloodinference
+build/
+dist/
+*.o
+*.obj
+*.pdb
+.env
+__pycache__/
+bench/*.gguf.tmp
+bench/results/
+*.bin

@@ -1,0 +1,69 @@
+namespace bloodinfer
+
+@derive(std.Json)
+struct OracleCase {
+    text: str,
+    ids: Vec<u32>,
+    roundtrip_ok: bool,
+}
+
+@derive(std.Json)
+struct OracleFile {
+    model: str,
+    tokens: u64,
+    merges: u64,
+    cases: Vec<OracleCase>,
+}
+
+fn default_model_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODINFER_MODEL") is .Some(p) { return p }
+    let home: str = match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => h,
+        .None => ".".clone(),
+    }
+    "${home}/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf"
+}
+
+/// Exact id equality with the Python oracle (bench/tokenizer_oracle.py) on 41 strings,
+/// plus decode round-trip.
+test "bpe ids match the python oracle on 41 strings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let mpath: str = default_model_path()
+        let m: Model = load(mpath) catch { _ => { assert false; return } }
+        let txt: str = try {
+            std.sys.Fs.read_text("bench/tokenizer_expected.json")?
+        } catch {
+            _ => { assert false; return }
+        }
+        let exp: OracleFile = std.json.decode<OracleFile>(txt) catch { _ => { assert false; return } }
+        assert exp.cases.len() == 41u64
+        assert m.tok.len() == exp.tokens
+        let matched: u64 = 0
+        for c in exp.cases {
+            let ids: Vec<u32> = m.tok.encode(c.text)
+            assert ids.len() == c.ids.len()
+            for i in 0..ids.len() {
+                assert ids[i] == c.ids[i]
+            }
+            assert m.tok.decode(ids) == c.text
+            matched += 1u64
+        }
+        assert matched == 41u64
+    }
+}
+
+/// Tokenizer edge cases on the real vocab: specials, empty, CJK and emoji round-trip.
+test "specials, empty string and unicode round-trip on the real vocab" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let mpath: str = default_model_path()
+        let m: Model = load(mpath) catch { _ => { assert false; return } }
+        assert m.tok.encode("").len() == 0u64
+        let sp: Vec<u32> = m.tok.encode("<|im_start|>user<|im_end|>")
+        assert sp[0] == 151644u32
+        assert sp[sp.len() - 1u64] == 151645u32
+        let s: str = "café 日本語 😀"
+        let ids: Vec<u32> = m.tok.encode(s)
+        assert m.tok.decode(ids) == s
+        assert ids.len() >= 4u64
+    }
+}
