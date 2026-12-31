@@ -245,6 +245,42 @@ by greedy generation. Use the fixed-ID replay for a matched decode comparison.
 - Investigate a worker lane for simultaneous requests and cancellation during prefill.
 - Improve pre-tokenisation parity with upstream Qwen.
 
-## BloodWorks
+## Blood fleet
 
-Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet — hub README, [catalog](https://github.com/tarunag10/BloodWorks/blob/main/catalog.json) and the generated [verification ledger](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md).
+
+<details>
+<summary>All 30 Blood repositories</summary>
+
+- [BloodWorks](https://github.com/tarunag10/BloodWorks) — hub: catalog, ledger, shared packages
+- [Blood-AI-Switchboard](https://github.com/tarunag10/Blood-AI-Switchboard)
+- [BloodAPI](https://github.com/tarunag10/BloodAPI)
+- [BloodAgentOS](https://github.com/tarunag10/BloodAgentOS)
+- [BloodBenchmark](https://github.com/tarunag10/BloodBenchmark)
+- [BloodBrowser](https://github.com/tarunag10/BloodBrowser)
+- [BloodBuild](https://github.com/tarunag10/BloodBuild)
+- [BloodCache](https://github.com/tarunag10/BloodCache)
+- [BloodCode](https://github.com/tarunag10/BloodCode)
+- [BloodContextForge](https://github.com/tarunag10/BloodContextForge)
+- [BloodContract](https://github.com/tarunag10/BloodContract)
+- [BloodDB](https://github.com/tarunag10/BloodDB)
+- [BloodDeploy](https://github.com/tarunag10/BloodDeploy)
+- [BloodDocument](https://github.com/tarunag10/BloodDocument)
+- [BloodDrive](https://github.com/tarunag10/BloodDrive)
+- [BloodEvidence](https://github.com/tarunag10/BloodEvidence)
+- [BloodFlow](https://github.com/tarunag10/BloodFlow)
+- [BloodGit](https://github.com/tarunag10/BloodGit)
+- [BloodInference](https://github.com/tarunag10/BloodInference)
+- [BloodLegalLint](https://github.com/tarunag10/BloodLegalLint)
+- [BloodObserve](https://github.com/tarunag10/BloodObserve)
+- [BloodQueue](https://github.com/tarunag10/BloodQueue)
+- [BloodReason](https://github.com/tarunag10/BloodReason)
+- [BloodRegulatory](https://github.com/tarunag10/BloodRegulatory)
+- [BloodResearch](https://github.com/tarunag10/BloodResearch)
+- [BloodStudio](https://github.com/tarunag10/BloodStudio)
+- [BloodTerminal](https://github.com/tarunag10/BloodTerminal)
+- [BloodTest](https://github.com/tarunag10/BloodTest)
+- [BloodTransaction](https://github.com/tarunag10/BloodTransaction)
+- [BloodVector](https://github.com/tarunag10/BloodVector)
+
+</details>
