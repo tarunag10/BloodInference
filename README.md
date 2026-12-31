@@ -244,3 +244,7 @@ by greedy generation. Use the fixed-ID replay for a matched decode comparison.
 - Compare long-context decode, wider model sizes and additional quantisation types.
 - Investigate a worker lane for simultaneous requests and cancellation during prefill.
 - Improve pre-tokenisation parity with upstream Qwen.
+
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
