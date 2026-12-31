@@ -1,0 +1,306 @@
+[
+  {
+    "id": "single_admitted_exact_fit",
+    "input": "{\"budget\":7,\"items\":[{\"id\":\"a\",\"prompt_tokens\":3,\"output_tokens\":4}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a"],
+      "deferred": [],
+      "used": 7,
+      "admitted_count": 1,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 7,
+      "remaining_budget": 0,
+      "utilization_pct": 100,
+      "rejected_ids": [],
+      "min_cost": 7
+    }
+  },
+  {
+    "id": "two_items_second_deferred",
+    "input": "{\"budget\":10,\"items\":[{\"id\":\"a\",\"prompt_tokens\":3,\"output_tokens\":4},{\"id\":\"b\",\"prompt_tokens\":4,\"output_tokens\":4}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a"],
+      "deferred": ["b"],
+      "used": 7,
+      "admitted_count": 1,
+      "deferred_count": 1,
+      "deferred_tokens": 8,
+      "requested_tokens": 15,
+      "remaining_budget": 3,
+      "utilization_pct": 70,
+      "rejected_ids": [],
+      "min_cost": 7
+    }
+  },
+  {
+    "id": "empty_items_remaining_full",
+    "input": "{\"budget\":500,\"items\":[]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": [],
+      "deferred": [],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 0,
+      "remaining_budget": 500,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 0
+    }
+  },
+  {
+    "id": "zero_budget_single_item_deferred",
+    "input": "{\"budget\":0,\"items\":[{\"id\":\"a\",\"prompt_tokens\":1,\"output_tokens\":0}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": [],
+      "deferred": ["a"],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 1,
+      "deferred_tokens": 1,
+      "requested_tokens": 1,
+      "remaining_budget": 0,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 1
+    }
+  },
+  {
+    "id": "greedy_order_mixed",
+    "input": "{\"budget\":15,\"items\":[{\"id\":\"a\",\"prompt_tokens\":6,\"output_tokens\":4},{\"id\":\"b\",\"prompt_tokens\":5,\"output_tokens\":5},{\"id\":\"c\",\"prompt_tokens\":2,\"output_tokens\":3}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a", "c"],
+      "deferred": ["b"],
+      "used": 15,
+      "admitted_count": 2,
+      "deferred_count": 1,
+      "deferred_tokens": 10,
+      "requested_tokens": 25,
+      "remaining_budget": 0,
+      "utilization_pct": 100,
+      "rejected_ids": [],
+      "min_cost": 5
+    }
+  },
+  {
+    "id": "first_too_large_rest_fit",
+    "input": "{\"budget\":10,\"items\":[{\"id\":\"big\",\"prompt_tokens\":6,\"output_tokens\":6},{\"id\":\"small\",\"prompt_tokens\":2,\"output_tokens\":2}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["small"],
+      "deferred": ["big"],
+      "used": 4,
+      "admitted_count": 1,
+      "deferred_count": 1,
+      "deferred_tokens": 12,
+      "requested_tokens": 16,
+      "remaining_budget": 6,
+      "utilization_pct": 40,
+      "rejected_ids": [],
+      "min_cost": 4
+    }
+  },
+  {
+    "id": "all_admitted_under_budget",
+    "input": "{\"budget\":100,\"items\":[{\"id\":\"a\",\"prompt_tokens\":10,\"output_tokens\":10},{\"id\":\"b\",\"prompt_tokens\":5,\"output_tokens\":5}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a", "b"],
+      "deferred": [],
+      "used": 30,
+      "admitted_count": 2,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 30,
+      "remaining_budget": 70,
+      "utilization_pct": 30,
+      "rejected_ids": [],
+      "min_cost": 10
+    }
+  },
+  {
+    "id": "zero_cost_rejected",
+    "input": "{\"budget\":50,\"items\":[{\"id\":\"z\",\"prompt_tokens\":0,\"output_tokens\":0},{\"id\":\"a\",\"prompt_tokens\":2,\"output_tokens\":3}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a"],
+      "deferred": [],
+      "used": 5,
+      "admitted_count": 1,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 5,
+      "remaining_budget": 45,
+      "utilization_pct": 10,
+      "rejected_ids": ["z"],
+      "min_cost": 5
+    }
+  },
+  {
+    "id": "token_bound_rejected",
+    "input": "{\"budget\":1000,\"items\":[{\"id\":\"over\",\"prompt_tokens\":1000000001,\"output_tokens\":0},{\"id\":\"ok\",\"prompt_tokens\":1,\"output_tokens\":1}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["ok"],
+      "deferred": [],
+      "used": 2,
+      "admitted_count": 1,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 2,
+      "remaining_budget": 998,
+      "utilization_pct": 0,
+      "rejected_ids": ["over"],
+      "min_cost": 2
+    }
+  },
+  {
+    "id": "blank_id_error",
+    "input": "{\"budget\":10,\"items\":[{\"id\":\" \",\"prompt_tokens\":1,\"output_tokens\":1}]}",
+    "expected": {
+      "ok": false,
+      "error": "invalid or duplicate request",
+      "admitted": [],
+      "deferred": [],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 0,
+      "remaining_budget": 0,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 0
+    }
+  },
+  {
+    "id": "duplicate_id_error",
+    "input": "{\"budget\":10,\"items\":[{\"id\":\"a\",\"prompt_tokens\":1,\"output_tokens\":1},{\"id\":\"a\",\"prompt_tokens\":2,\"output_tokens\":2}]}",
+    "expected": {
+      "ok": false,
+      "error": "invalid or duplicate request",
+      "admitted": [],
+      "deferred": [],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 0,
+      "remaining_budget": 0,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 0
+    }
+  },
+  {
+    "id": "budget_out_of_range_error",
+    "input": "{\"budget\":1000000000001,\"items\":[]}",
+    "expected": {
+      "ok": false,
+      "error": "budget out of range",
+      "admitted": [],
+      "deferred": [],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 0,
+      "remaining_budget": 0,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 0
+    }
+  },
+  {
+    "id": "overflow_tokens_rejected",
+    "input": "{\"budget\":100,\"items\":[{\"id\":\"max\",\"prompt_tokens\":18446744073709551615,\"output_tokens\":1},{\"id\":\"ok\",\"prompt_tokens\":2,\"output_tokens\":1}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["ok"],
+      "deferred": [],
+      "used": 3,
+      "admitted_count": 1,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 3,
+      "remaining_budget": 97,
+      "utilization_pct": 3,
+      "rejected_ids": ["max"],
+      "min_cost": 3
+    }
+  },
+  {
+    "id": "utilization_rounding",
+    "input": "{\"budget\":3,\"items\":[{\"id\":\"a\",\"prompt_tokens\":1,\"output_tokens\":0}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a"],
+      "deferred": [],
+      "used": 1,
+      "admitted_count": 1,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 1,
+      "remaining_budget": 2,
+      "utilization_pct": 33,
+      "rejected_ids": [],
+      "min_cost": 1
+    }
+  },
+  {
+    "id": "deferred_tokens_multiple",
+    "input": "{\"budget\":5,\"items\":[{\"id\":\"a\",\"prompt_tokens\":4,\"output_tokens\":0},{\"id\":\"b\",\"prompt_tokens\":3,\"output_tokens\":0},{\"id\":\"c\",\"prompt_tokens\":4,\"output_tokens\":0}]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": ["a"],
+      "deferred": ["b", "c"],
+      "used": 4,
+      "admitted_count": 1,
+      "deferred_count": 2,
+      "deferred_tokens": 7,
+      "requested_tokens": 11,
+      "remaining_budget": 1,
+      "utilization_pct": 80,
+      "rejected_ids": [],
+      "min_cost": 3
+    }
+  },
+  {
+    "id": "budget_zero_empty_items",
+    "input": "{\"budget\":0,\"items\":[]}",
+    "expected": {
+      "ok": true,
+      "error": "",
+      "admitted": [],
+      "deferred": [],
+      "used": 0,
+      "admitted_count": 0,
+      "deferred_count": 0,
+      "deferred_tokens": 0,
+      "requested_tokens": 0,
+      "remaining_budget": 0,
+      "utilization_pct": 0,
+      "rejected_ids": [],
+      "min_cost": 0
+    }
+  }
+]

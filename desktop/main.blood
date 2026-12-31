@@ -1,19 +1,97 @@
 namespace inference_desktop
 
+priv const SAMPLE: str = "{\"budget\":10,\"items\":[{\"id\":\"a\",\"prompt_tokens\":3,\"output_tokens\":4},{\"id\":\"b\",\"prompt_tokens\":4,\"output_tokens\":4}]}"
+
 @derive(Eq)
-enum Msg { Edit(str), Analyze, Clear }
+enum Msg { Edit(str), Analyze, LoadSample, Clear }
+
+struct Summary {
+    status: str
+    admitted_line: str
+    deferred_line: str
+    used_line: str
+    remaining_line: str
+    util_line: str
+    requested_line: str
+    rejected_line: str
+    min_cost_line: str
+}
 
 struct State {
-    input: str = "{\"budget\":10,\"items\":[{\"id\":\"a\",\"prompt_tokens\":3,\"output_tokens\":4},{\"id\":\"b\",\"prompt_tokens\":4,\"output_tokens\":4}]}"
-    result: str = "Ready"
+    input: str = SAMPLE
+    status: str = "Ready"
+    admitted_line: str = "Admitted: -"
+    deferred_line: str = "Deferred: -"
+    used_line: str = "Used tokens: -"
+    remaining_line: str = "Remaining budget: -"
+    util_line: str = "Utilization: -"
+    requested_line: str = "Requested tokens: -"
+    rejected_line: str = "Rejected: -"
+    min_cost_line: str = "Min cost: -"
+}
+
+fn empty_summary() -> Summary {
+    Summary { status: "Ready", admitted_line: "Admitted: -", deferred_line: "Deferred: -", used_line: "Used tokens: -", remaining_line: "Remaining budget: -", util_line: "Utilization: -", requested_line: "Requested tokens: -", rejected_line: "Rejected: -", min_cost_line: "Min cost: -" }
+}
+
+fn analyze_summary(input: str) -> Summary {
+    let out = empty_summary()
+    if input.len() > MAX_INPUT_BYTES {
+        out.status = "Input exceeds 1 MiB"
+        return out
+    }
+    let encoded = process_json(input) ?? ""
+    let r = std.json.decode<Response>(encoded) catch {
+        std.json.Bad { .. } => {
+            out.status = "Invalid JSON"
+            return out
+        }
+    }
+    if !r.ok {
+        out.status = r.error.clone()
+        return out
+    }
+    out.status = "Plan complete: ${r.admitted_count} admitted, ${r.deferred_count} deferred"
+    out.admitted_line = "Admitted: ${r.admitted_count}"
+    out.deferred_line = "Deferred: ${r.deferred_count}"
+    out.used_line = "Used tokens: ${r.used}"
+    out.remaining_line = "Remaining budget: ${r.remaining_budget}"
+    out.util_line = "Utilization: ${r.utilization_pct}%"
+    out.requested_line = "Requested tokens: ${r.requested_tokens}"
+    out.rejected_line = "Rejected: ${r.rejected_ids.len()}"
+    out.min_cost_line = "Min cost: ${r.min_cost}"
+    out
 }
 
 fn analyze(input: str) -> str {
-    if input.len() > 1048576 { return "Input exceeds 1 MiB" }
-    let encoded = process_json(input) ?? ""
-    let result = std.json.decode<Response>(encoded) catch { std.json.Bad { .. } => return "Invalid JSON" }
-    if !result.ok { return result.error.clone() }
-    "Admitted: ${result.admitted.len()} | Deferred: ${result.deferred.len()} | Tokens: ${result.used}"
+    let r = analyze_summary(input)
+    if !r.status.starts_with("Plan complete") { return r.status.clone() }
+    "${r.status} | ${r.admitted_line} | ${r.deferred_line} | ${r.used_line} | ${r.remaining_line} | ${r.util_line}"
+}
+
+fn reset_state(mut s: State) {
+    let base = empty_summary()
+    s.status = base.status
+    s.admitted_line = base.admitted_line
+    s.deferred_line = base.deferred_line
+    s.used_line = base.used_line
+    s.remaining_line = base.remaining_line
+    s.util_line = base.util_line
+    s.requested_line = base.requested_line
+    s.rejected_line = base.rejected_line
+    s.min_cost_line = base.min_cost_line
+}
+
+fn apply_summary(mut s: State, move r: Summary) {
+    s.status = r.status
+    s.admitted_line = r.admitted_line
+    s.deferred_line = r.deferred_line
+    s.used_line = r.used_line
+    s.remaining_line = r.remaining_line
+    s.util_line = r.util_line
+    s.requested_line = r.requested_line
+    s.rejected_line = r.rejected_line
+    s.min_cost_line = r.min_cost_line
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
@@ -23,30 +101,53 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let result_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(16.0), radius: 10.0 })
     v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
         v.text("title", "BloodInference", title)
-        v.label("Inference token budget planning")
+        v.label("Plan bounded inference request admission from JSON. No inference is performed.")
         v.field("input", "Requests JSON", s.input, ui.FieldSpec { h: .Fixed(42.0) }) { move value => .Edit(move value) }
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            v.button("analyze", "Plan admission", .Analyze)
+            v.button("analyze", "Analyze", .Analyze)
+            v.button("sample", "Load sample", .LoadSample)
             v.button("clear", "Clear", .Clear)
         }
         v.col("result", ui.Box { style: result_style, gap: 8.0 }) { mut v =>
             v.label("Summary")
-            v.label(s.result)
+            v.label(s.admitted_line)
+            v.label(s.deferred_line)
+            v.label(s.used_line)
+            v.label(s.remaining_line)
+            v.label(s.util_line)
+            v.label(s.requested_line)
+            v.label(s.rejected_line)
+            v.label(s.min_cost_line)
+            v.label(s.status)
         }
     }
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
-        .Edit(value) => { s.input = value.clone(); s.result = "Ready" }
-        .Analyze => s.result = analyze(s.input)
-        .Clear => { s.input = ""; s.result = "Ready" }
+        .Edit(value) => {
+            s.input = value.clone()
+            reset_state(mut s)
+        }
+        .Analyze => {
+            let r = analyze_summary(s.input)
+            apply_summary(mut s, r)
+        }
+        .LoadSample => {
+            s.input = SAMPLE.clone()
+            reset_state(mut s)
+            s.status = "Sample loaded"
+        }
+        .Clear => {
+            s.input = ""
+            reset_state(mut s)
+        }
     }
     move cmds
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run("BloodInference", 720.0, 340.0, State {}, draw, on) }
+    provide { ui.WindowHost } { ui.run("BloodInference", 720.0, 560.0, State {}, draw, on) }
 }
 
 pub fn bench_desktop_action(mut b: std.perf.Bencher) -> u64 {

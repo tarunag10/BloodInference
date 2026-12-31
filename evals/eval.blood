@@ -1,0 +1,126 @@
+namespace blood_inference
+
+@derive(std.Json)
+pub struct EvalCase {
+    pub id: str
+    pub input: str
+    pub expected: Response
+}
+
+@derive(std.Json)
+pub struct EvalReport {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub pass_rate_bps: u64
+    pub failed_ids: Vec<str>
+}
+
+pub const EVAL_THRESHOLD_BPS: u64 = 9000
+
+pub fn score_bps(total: u64, passed: u64) -> u64 {
+    if total == 0 { return 0 }
+    let scaled = passed * 10000
+    let q = scaled / total
+    let rem = scaled % total
+    if rem * 2 >= total { q + 1 } else { q }
+}
+
+pub fn threshold_ok(bps: u64) -> bool {
+    bps >= EVAL_THRESHOLD_BPS
+}
+
+pub fn responses_equal(a: Response, b: Response) -> bool {
+    if a.ok != b.ok { return false }
+    if a.error != b.error { return false }
+    if a.admitted.len() != b.admitted.len() { return false }
+    for i in 0..a.admitted.len() {
+        if a.admitted[i] != b.admitted[i] { return false }
+    }
+    if a.deferred.len() != b.deferred.len() { return false }
+    for i in 0..a.deferred.len() {
+        if a.deferred[i] != b.deferred[i] { return false }
+    }
+    if a.used != b.used { return false }
+    if a.admitted_count != b.admitted_count { return false }
+    if a.deferred_count != b.deferred_count { return false }
+    if a.deferred_tokens != b.deferred_tokens { return false }
+    if a.requested_tokens != b.requested_tokens { return false }
+    if a.remaining_budget != b.remaining_budget { return false }
+    if a.utilization_pct != b.utilization_pct { return false }
+    if a.rejected_ids.len() != b.rejected_ids.len() { return false }
+    for i in 0..a.rejected_ids.len() {
+        if a.rejected_ids[i] != b.rejected_ids[i] { return false }
+    }
+    if a.min_cost != b.min_cost { return false }
+    true
+}
+
+priv fn decode_failed() -> Response {
+    Response { ok: false, error: "__decode_failed__", admitted: [], deferred: [], used: 0, admitted_count: 0, deferred_count: 0, deferred_tokens: 0, requested_tokens: 0, remaining_budget: 0, utilization_pct: 0, rejected_ids: [], min_cost: 0 }
+}
+
+priv fn decode_response(text: str) -> Response {
+    let r = std.json.decode<Response>(text) catch {
+        std.json.Bad { .. } => {
+            return decode_failed()
+        }
+    }
+    r
+}
+
+pub fn eval_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let path = "evals/cases.json"
+    let args = std.os.args()
+    if args.len() > 0 { path = args[0].clone() }
+    let raw = std.sys.Fs.read_regular_bounded(path, 8388608) catch {
+        std.sys.IoError { .. } => {
+            return 1
+        }
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => {
+            return 1
+        }
+    }
+    let cases = std.json.decode<Vec<EvalCase>>(text) catch {
+        std.json.Bad { .. } => {
+            return 1
+        }
+    }
+    let total: u64 = 0
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let failed_ids: Vec<str> = []
+    for i in 0..cases.len() {
+        let c = cases[i]
+        total += 1
+        let encoded = process_json(c.input) ?? ""
+        let matched = false
+        if !encoded.is_empty() {
+            let got = decode_response(encoded)
+            if responses_equal(got, c.expected) { matched = true }
+        }
+        if matched {
+            passed += 1
+        } else {
+            failed += 1
+            failed_ids.push(c.id.clone())
+        }
+    }
+    let bps = score_bps(total, passed)
+    let report = EvalReport { total, passed, failed, pass_rate_bps: bps, failed_ids }
+    let out = std.json.encode(report)
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => {
+            return 1
+        }
+    }
+    if threshold_ok(bps) { 0 } else { 1 }
+}
+
+namespace blood_inference.eval_app
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    blood_inference.eval_main()
+}

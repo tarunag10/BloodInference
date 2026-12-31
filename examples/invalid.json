@@ -1,0 +1,6 @@
+{
+  "budget": 10,
+  "items": [
+    { "id": "", "prompt_tokens": 1, "output_tokens": 1 }
+  ]
+}

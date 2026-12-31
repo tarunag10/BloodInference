@@ -1,0 +1,60 @@
+namespace blood_inference
+
+priv fn base_response() -> Response {
+    Response { ok: true, error: "", admitted: [], deferred: [], used: 0, admitted_count: 0, deferred_count: 0, deferred_tokens: 0, requested_tokens: 0, remaining_budget: 0, utilization_pct: 0, rejected_ids: [], min_cost: 0 }
+}
+
+test "score bps handles empty and rounding" {
+    assert score_bps(0, 0) == 0
+    assert score_bps(16, 16) == 10000
+    assert score_bps(16, 15) == 9375
+    assert score_bps(3, 1) == 3333
+    assert score_bps(3, 2) == 6667
+    assert score_bps(2, 1) == 5000
+}
+
+test "threshold accepts 9000 bps" {
+    assert threshold_ok(9000) == true
+    assert threshold_ok(10000) == true
+    assert threshold_ok(8999) == false
+    assert threshold_ok(0) == false
+}
+
+test "responses equal compares summary fields" {
+    let a = base_response()
+    let b = base_response()
+    assert responses_equal(a, b) == true
+    let c = base_response()
+    c.used = 7
+    let d = base_response()
+    assert responses_equal(d, c) == false
+    let e = base_response()
+    e.utilization_pct = 70
+    let f = base_response()
+    assert responses_equal(f, e) == false
+    let g = base_response()
+    g.min_cost = 1
+    let h = base_response()
+    assert responses_equal(h, g) == false
+}
+
+test "responses equal compares id lists" {
+    let a1 = base_response()
+    a1.admitted.push("x")
+    a1.admitted.push("y")
+    let b1 = base_response()
+    b1.admitted.push("x")
+    b1.admitted.push("y")
+    assert responses_equal(a1, b1) == true
+    let a2 = base_response()
+    a2.admitted.push("x")
+    a2.admitted.push("y")
+    let c2 = base_response()
+    c2.admitted.push("y")
+    c2.admitted.push("x")
+    assert responses_equal(a2, c2) == false
+    let a3 = base_response()
+    let d3 = base_response()
+    d3.rejected_ids.push("z")
+    assert responses_equal(a3, d3) == false
+}
