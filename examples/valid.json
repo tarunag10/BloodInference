@@ -1,7 +1,0 @@
-{
-  "budget": 10,
-  "items": [
-    { "id": "a", "prompt_tokens": 3, "output_tokens": 4 },
-    { "id": "b", "prompt_tokens": 4, "output_tokens": 4 }
-  ]
-}

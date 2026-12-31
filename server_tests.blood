@@ -1,0 +1,85 @@
+namespace bloodinfer
+
+test "serves the dark chat UI at /" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        provide { App(move m, "tiny.gguf") } {
+            let res: http.Response = http.call(.Get, "/")
+            assert res.status == 200u16
+            assert res.content_type.starts_with("text/html")
+            let body: str = std.text.from_utf8_lossy(http.Body.as_bytes(res.body))
+            assert body.contains("BloodInference")
+            assert body.contains("/api/chat")
+        }
+    }
+}
+
+test "health, models and stats report the injected tiny model" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        provide { App(move m, "tiny.gguf") } {
+            let h: http.Response = http.call(.Get, "/api/health")
+            assert h.status == 200u16
+            let hb: str = std.text.from_utf8_lossy(http.Body.as_bytes(h.body))
+            assert hb.contains("\"ok\":true")
+            assert hb.contains("tiny.gguf")
+            let ms: http.Response = http.call(.Get, "/api/models")
+            assert ms.status == 200u16
+            let mb: str = std.text.from_utf8_lossy(http.Body.as_bytes(ms.body))
+            assert mb.contains("\"layers\":2")
+            let st: http.Response = http.call(.Get, "/api/stats")
+            assert st.status == 200u16
+            let sb: str = std.text.from_utf8_lossy(http.Body.as_bytes(st.body))
+            assert sb.contains("requests")
+        }
+    }
+}
+
+test "POST /api/generate returns JSON text and counts, bad bodies 400" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        provide { App(move m, "tiny.gguf") } {
+            let body: str = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":4,"temperature":0}"#
+            let r: http.Response = http.call(.Post, "/api/generate", "content-type: application/json\r\n", body)
+            assert r.status == 200u16
+            let txt: str = std.text.from_utf8_lossy(http.Body.as_bytes(r.body))
+            assert txt.contains("\"tokens\":")
+            assert txt.contains("\"tok_s\":")
+            assert txt.contains("\"text\":")
+            let bad: http.Response = http.call(.Post, "/api/generate", "content-type: application/json\r\n", "{broken")
+            assert bad.status == 400u16
+            let empty: http.Response = http.call(.Post, "/api/generate", "content-type: application/json\r\n", r#"{"messages":[]}"#)
+            assert empty.status == 400u16
+        }
+    }
+}
+
+test "POST /api/chat returns SSE events ending with done" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        provide { App(move m, "tiny.gguf") } {
+            let body: str = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":3,"temperature":0}"#
+            let r: http.Response = http.call(.Post, "/api/chat", "content-type: application/json\r\n", body)
+            assert r.status == 200u16
+            assert r.content_type.starts_with("text/event-stream")
+            let txt: str = std.text.from_utf8_lossy(http.Body.as_bytes(r.body))
+            assert txt.starts_with("data: {")
+            assert txt.contains("\"done\":true")
+            assert txt.contains("\"tok_s\":")
+            let bad: http.Response = http.call(.Post, "/api/chat", "content-type: application/json\r\n", "not json")
+            assert bad.status == 400u16
+        }
+    }
+}
+
+test "unknown API route is 404 and wrong method is 405" {
+    provide { std.sys.SystemFs } {
+        let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        provide { App(move m, "tiny.gguf") } {
+            let missing: http.Response = http.call(.Get, "/api/nope")
+            assert missing.status == 404u16
+            let wrong: http.Response = http.call(.Get, "/api/chat")
+            assert wrong.status == 405u16
+        }
+    }
+}
