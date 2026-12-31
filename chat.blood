@@ -84,7 +84,7 @@ pub fn Gen.next(mut g: Gen, m: Model) -> Option<u32> {
 
 test "chatml template matches the Qwen2.5-Instruct format" {
     let msgs: Vec<Msg> = [
-        Msg { role: "user".clone(), content: "Name three fruits.".clone() },
+        Msg { role: "user", content: "Name three fruits." },
     ]
     let p: str = chatml(msgs)
     assert p == "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nName three fruits.<|im_end|>\n<|im_start|>assistant\n"
@@ -92,10 +92,10 @@ test "chatml template matches the Qwen2.5-Instruct format" {
 
 test "chatml uses a caller system message and multiple turns" {
     let msgs: Vec<Msg> = [
-        Msg { role: "system".clone(), content: "Be brief.".clone() },
-        Msg { role: "user".clone(), content: "Hi".clone() },
-        Msg { role: "assistant".clone(), content: "Hello!".clone() },
-        Msg { role: "user".clone(), content: "Bye".clone() },
+        Msg { role: "system", content: "Be brief." },
+        Msg { role: "user", content: "Hi" },
+        Msg { role: "assistant", content: "Hello!" },
+        Msg { role: "user", content: "Bye" },
     ]
     let p: str = chatml(msgs)
     assert p == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"

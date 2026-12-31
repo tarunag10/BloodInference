@@ -319,7 +319,7 @@ fn basename_of(p: str) -> str {
         if p.byte(i) == 47u8 { last = i + 1u64 }
         continue(i + 1u64)
     }
-    if last < n { p[last..n].clone() } else { "model".clone() }
+    if last < n { p[last..n].clone() } else { "model" }
 }
 
 /// `serve` subcommand: loads `--model`, then serves HTTP until killed.
@@ -331,7 +331,7 @@ pub fn serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     let port_s: str = arg_value(args, "--port", "")
     let port_env: str = std.sys.Env.var_non_empty("BLOOD_PORT") ?? ""
-    let ps: str = if port_s.len() > 0 { port_s } else if port_env.len() > 0 { port_env } else { "8116".clone() }
+    let ps: str = if port_s.len() > 0 { port_s } else if port_env.len() > 0 { port_env } else { "8116" }
     let port: u64 = std.num.parse_u64(ps) catch { _ => 8116u64 }
     let t0: u64 = std.perf.now_ns()
     let m: Model = load(mp) catch {

@@ -168,7 +168,7 @@ priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let prompt: str = if raw {
         prompt_raw
     } else {
-        let msgs: Vec<Msg> = [Msg { role: "user".clone(), content: prompt_raw }]
+        let msgs: Vec<Msg> = [Msg { role: "user", content: prompt_raw }]
         chatml(msgs)
     }
     let params: SampleParams = SampleParams {
@@ -238,14 +238,14 @@ pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str ne
 priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tiny: bool = has_flag(args, "--tiny")
     let given: str = model_path(args)
-    let mp: str = if given.len() == 0 { "bench/tiny.gguf".clone() } else { given }
+    let mp: str = if given.len() == 0 { "bench/tiny.gguf" } else { given }
     let max_new: u64 = flag_u64(args, "--max-new", 32u64)
     let prompt: str = if tiny {
-        "abc".clone()
+        "abc"
     } else if flag_value(args, "--prompt", "").len() > 0 {
         flag_value(args, "--prompt", "")
     } else {
-        let msgs: Vec<Msg> = [Msg { role: "user".clone(), content: "Name three fruits.".clone() }]
+        let msgs: Vec<Msg> = [Msg { role: "user", content: "Name three fruits." }]
         chatml(msgs)
     }
     let ctx: u64 = if tiny { 64u64 } else { DEFAULT_CTX }

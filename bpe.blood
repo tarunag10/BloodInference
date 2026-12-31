@@ -484,9 +484,9 @@ test "byte-to-unicode table round trips" {
 }
 
 test "bpe merges and decodes a tiny vocab" {
-    let toks: Vec<str> = ["a".clone(), "b".clone(), "c".clone(), "ab".clone(), "abc".clone(), " ".clone(), "Ġ".clone(), "Ġa".clone(), "<|s|>".clone()]
-    let merges: Vec<str> = ["a b".clone(), "ab c".clone(), "Ġ a".clone()]
-    let spec: Vec<str> = ["<|s|>".clone()]
+    let toks: Vec<str> = ["a", "b", "c", "ab", "abc", " ", "Ġ", "Ġa", "<|s|>"]
+    let merges: Vec<str> = ["a b", "ab c", "Ġ a"]
+    let spec: Vec<str> = ["<|s|>"]
     let t: Tokenizer = Tokenizer.new(toks, merges, spec)
     assert t.len() == 9u64
     assert t.find("ab") == .Some(3u32)

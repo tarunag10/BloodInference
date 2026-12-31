@@ -19,7 +19,7 @@ fn default_model_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("BLOODINFER_MODEL") is .Some(p) { return p }
     let home: str = match std.sys.Env.var_non_empty("HOME") {
         .Some(h) => h,
-        .None => ".".clone(),
+        .None => ".",
     }
     "${home}/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf"
 }

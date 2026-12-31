@@ -128,7 +128,7 @@ pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, st
             .Some(s) => s,
             .None => fail std.Malformed { at: 0 },
         },
-        .None => "qwen2".clone(),
+        .None => "qwen2",
     }
     let n_layer: u64 = kv_u64(bytes, "${arch}.block_count", 0u64)
     let n_embd: u64 = kv_u64(bytes, "${arch}.embedding_length", 0u64)
@@ -172,9 +172,9 @@ pub fn load(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, st
     let merges_raw: Vec<str> = read_str_array(bytes, "tokenizer.ggml.merges")
     if tokens.len() == 0u64 { fail std.Malformed { at: 0 } }
     let specs: Vec<str> = Vec.with_capacity<str>(3u64)
-    specs.push("<|im_start|>".clone())
-    specs.push("<|im_end|>".clone())
-    specs.push("<|endoftext|>".clone())
+    specs.push("<|im_start|>")
+    specs.push("<|im_end|>")
+    specs.push("<|endoftext|>")
     let tok: Tokenizer = Tokenizer.new(move tokens, move merges_raw, move specs)
     let tcount: u64 = info.tensor_count
     let bos: u32 = kv_u64(bytes, "tokenizer.ggml.bos_token_id", 0u64).to_u32()
