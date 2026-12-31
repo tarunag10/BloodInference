@@ -1,0 +1,131 @@
+namespace bloodinfer
+
+/// One active chat, bounded to the same context and output limit as the JSON route.
+struct Flight {
+    owner: u64,
+    g: Gen,
+    ids: Vec<u32>,
+    pending: Vec<u8>,
+    prompt_len: u64,
+    after_prompt: u64,
+    start: u64,
+    ready: u64,
+    first: u64,
+}
+
+/// Emit complete UTF-8 scalars. Preserve a possibly incomplete suffix for the next ID.
+fn stream_piece(mut pending: Vec<u8>, bytes: [u8]) -> str {
+    pending.push_bytes(bytes)
+    let n = pending.len()
+    let cut = n
+    let i = n
+    while i > 0 && n - i < 4 {
+        i -= 1
+        let b = pending[i]
+        if (b & 192u8) != 128u8 {
+            if b >= 194u8 && b <= 244u8 && n - i < utf8_len(b) { cut = i }
+            break
+        }
+    }
+    let piece = std.text.from_utf8_lossy(pending.view_of()[0..cut])
+    for j in cut..n { pending[j - cut] = pending[j] }
+    pending.truncate(n - cut)
+    piece
+}
+
+priv fn open_stream(mut s: ServerState, owner: u64, req: ChatRequest, reuse: bool) -> http.Outcome needs { std.tasks.Tasks } {
+    if s.active.is_some() {
+        return .Reply(http.Response.error_json(503, "busy", "chat already in progress"))
+    }
+    let head = http.ResponseHead.sse().with_header("X-Accel-Buffering", "no") catch { _ => return .Abort }
+    let params = SampleParams {
+        temperature: req.temperature ?? 0.7,
+        top_k: req.top_k ?? 40u64,
+        top_p: req.top_p ?? 0.9,
+        rep_penalty: req.repetition_penalty ?? 1.1,
+        seed: req.seed ?? 7u64,
+    }
+    let prompt = s.model.tok.encode(chatml(build_msgs(req)))
+    let start = std.perf.now_ns()
+    let session = if reuse && s.cached.is_some() {
+        s.cached.take().get() catch { _ => return .Abort }
+    } else { Session.new(s.model, CHAT_CTX) }
+    let g = Gen.resume(s.model, s.model.bytes(), prompt, params, clamp_new(req.max_tokens), move session)
+    let ready = std.perf.now_ns()
+    let after_prompt = g.s.pos
+    s.active = .Some(Flight { owner, after_prompt, g, ids: Vec.new<u32>(), pending: Vec.new<u8>(),
+        prompt_len: prompt.len(), start, ready, first: ready })
+    .Pull { head, flight: http.FlightId.new(owner) }
+}
+
+priv fn stream_event(mut s: ServerState, owner: u64, reuse: bool) -> (http.PullStep, str) needs { std.tasks.Tasks } {
+    let f = s.active.take().get() catch { _ => return (.Abort, "") }
+    if f.owner != owner {
+        s.active = .Some(move f)
+        return (.Abort, "")
+    }
+    if f.g.next(s.model) is .Some(id) {
+        if f.ids.len() == 0 { f.first = std.perf.now_ns() }
+        f.ids.push(id)
+        let bytes = s.model.tok.token_bytes(id)
+        let token = stream_piece(mut f.pending, bytes.view_of())
+        s.active = .Some(move f)
+        // More can coalesce many pulls in a single turn. Wait hands the
+        // current chunk to the live reactor before calculating another ID.
+        return (.Wait, "data: {\"token\":\"${json_escape(token)}\",\"id\":${id.to_u64()}}\n\n")
+    }
+    let elapsed = std.perf.now_ns() - f.ready
+    let n = f.ids.len()
+    s.requests += 1
+    s.tokens_generated += n
+    let steps = f.g.s.pos - f.after_prompt
+    s.gen_ns += elapsed
+    s.steps += steps
+    let text = s.model.tok.decode(f.ids)
+    let pp = (f.ready - f.start).to_f64() / 1_000_000.0
+    let ttft = (f.first - f.start).to_f64() / 1_000_000.0
+    let used = f.g.reused
+    let event = "data: {\"done\":true,\"tokens\":${n},\"decode_steps\":${steps},\"tok_s\":${tok_s_of(steps, elapsed)},\"ms\":${elapsed.to_f64() / 1_000_000.0},\"prompt_tokens\":${f.prompt_len},\"ctx\":${CHAT_CTX},\"prefill_ms\":${pp},\"ttft_ms\":${ttft},\"reused\":${used},\"text\":\"${json_escape(text)}\"}\n\n"
+    if reuse { s.cached = .Some(move f.g.s) }
+    (.Done, event)
+}
+
+layer Live(move model: Model, move name: str, reuse: bool): http.Exchange needs { std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = make_shared(model, name)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts = routes()
+        for i in 0..rts.len() { b.add_endpoint(rts[i], i.to_u32())? }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
+        if req.route_id() != 4 { return .Reply(dispatch(state, req)) }
+        let .Some(parsed) = parse_chat(req) else {
+            return .Reply(http.Response.error_json(400, "invalid_json", "invalid chat request"))
+        }
+        if parsed.messages.len() == 0 {
+            return .Reply(http.Response.error_json(400, "empty_messages", "messages must not be empty"))
+        }
+        if parsed.messages.len() > 64 {
+            return .Reply(http.Response.error_json(400, "too_many_messages", "at most 64 messages"))
+        }
+        std.sync.Shared.with_mutex(state, { mut s => open_stream(mut s, meta.request_id, parsed, reuse) })
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let (action, chunk) = std.sync.Shared.with_mutex(state, { mut s =>
+            stream_event(mut s, flight.raw(), reuse)
+        })
+        out.push_str(chunk)
+        action
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if s.active is .Some(f) {
+                if f.owner == meta.request_id { s.active = .None }
+            }
+        })
+    }
+}

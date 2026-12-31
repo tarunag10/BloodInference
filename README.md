@@ -7,8 +7,9 @@ built from the model's own `tokens`/`merges` metadata, and runs a qwen2 transfor
 logits) over Q4_0 / Q8_0 / F32 weights, dequantising inside `matvec`. On top of that it ships
 sampling (greedy / temperature / top-k / top-p / repetition penalty), a ChatML chat loop, a CLI, an
 HTTP API with an SSE-formatted chat endpoint and a dark browser chat UI, tests, and a measured
-benchmark. On this host it generates coherent English from **Qwen2.5-0.5B-Instruct Q4_0** (428 MB)
-at **1.31 tok/s** single-threaded, with tiny-model logits matching a numpy oracle to **≤ 1e-4**.
+benchmark. The CPU path uses eight-lane float arithmetic and parallel row chunks. See
+[CPU measurements and reproduction](docs/CPU.md) for a fixed Qwen2.5-0.5B Q4_0 trace.
+The historical benchmark below describes the scalar version.
 
 - Status: **working end-to-end; 0.5B generation verified** (see "Status" for the partial items)
 - Toolchain: Blood `0.0.28` (pinned), `package.lock` committed
@@ -42,22 +43,17 @@ Works (verified on this host):
 - **HTTP API + UI** (`server.blood`, `web_ui.blood`): `GET /`, `/api/health`, `/api/models`,
   `/api/stats`; `POST /api/generate` (JSON); `POST /api/chat` (`text/event-stream`). Dark chat UI
   with streaming reader, temperature / max-token controls, tok/s and prompt-debug line, no CDN.
-- **Tests**: 20 native tests green (BPE, GGUF loader, tiny-model parity, KV cache, sampler, ChatML,
-  server via `http.call`). 10 pure tests pass under `--engine vm` (the other 10 need file I/O).
+- **Tests**: 26 native tests (BPE, GGUF loader, tiny-model parity, KV cache, sampler, ChatML,
+  server via `http.call`). Run the native suite for file, mapping and scheduler support.
 - **Benchmark**: `bench/bench.py` → `bench/results.json` + table below.
 
 Partial / caveats (stated honestly):
 
-- **SSE is buffered, not chunk-flushed.** `http.App` handlers return one `http.Response`; the handler
-  generates all tokens, then returns one `text/event-stream` body (per-token `data:` events + final
-  `done` event, `Content-Length` set). The UI parses it with a `ReadableStream` reader and does get
-  the `done` event, but bytes arrive in one flush, not token-by-token. True incremental streaming
-  needs the lower-level `http.Exchange` `Outcome.Pull`/`Sse` path. A JSON fallback was not needed.
-- **Speed:** 1.31 tok/s decode vs **6.91 tok/s** for the numpy float32 single-token baseline
-  (`bench/baseline.py qwen`, dequantised weights cached, BLAS matmul). Blood's scalar `matvec`
-  dequantises every weight on every token and has no SIMD/threading, so it **loses to numpy on the
-  0.5B model** while winning on the tiny model and the tokenizer. See benchmark.
-- **Greedy benchmark stops early:** `bench --max-new 32` with `rep_penalty = 1.0` emits 10 tokens
+- **Live chat** uses HTTP/1.1 chunked SSE. One chat runs at a time. Each prefill and forward
+  pass can delay other requests on the same reactor. The legacy in-memory App adapter buffers.
+- **CPU selection** uses `BLOOD_THREADS`. Compare one, four and eight workers locally.
+  SIMD processes compressed GGUF blocks with scalar-order summation.
+- **Historical greedy benchmark stops early:** `bench --max-new 32` with `rep_penalty = 1.0` emits 10 tokens
   then `<|im_end|>`; the measured decode throughput is over those 10 tokens (32-token runs with
   `--rep 1.1` in `gen` do not hit eos).
 - **Pre-tokenizer is the simplified GPT-2 approximation** (contractions, ` ?\p{L}+`, ` ?\p{N}+`,
@@ -65,12 +61,9 @@ Partial / caveats (stated honestly):
   exactly in the oracle; it is not Qwen2's exact regex. Ids match the oracle by construction and the
   common English cases match the real Qwen tokenizer, but exotic punctuation/emoji boundaries may
   differ from upstream Qwen.
-- **Per-token SSE text** decodes each token alone; a UTF-8 character split across tokens can show a
-  replacement char mid-stream. The final `done` event carries `text` decoded from the whole byte
-  stream, and the UI replaces the message with it.
-- **No mmap:** the whole file is read into a `std.bytes.Bytes` (428 MB for the 0.5B model); load
-  takes ~1.1 s warm. Prompt prefill recomputes from position 0 per request (KV cache is per-request,
-  not reused across requests).
+- **Mapping** is opt-in with `gen --mmap` on immutable local files. The server owns its buffer.
+- **Prefix reuse** is opt-in with `serve --prefix-cache` for single-user local chat only.
+  A warm response can reveal shared prompt prefixes through latency and its reused count.
 - **Context trimming** keeps the last `ctx-1` token ids of the prompt, which can cut the system
   message for very long chats.
 - **Sampling randomness** is xorshift64, not a cryptographic RNG; `--temp 0` / `--top-k 1` are
@@ -78,9 +71,6 @@ Partial / caveats (stated honestly):
 
 Not done yet:
 
-- True incremental SSE streaming (chunked, per-token flush) — UI works with the buffered body.
-- SIMD / blocked / multi-threaded matvec (the measured speed gap vs numpy).
-- KV-cache reuse across requests / prompt prefix caching.
 - Sampling tests for exact stochastic outcomes beyond determinism, RNG id range and penalty.
 - `stop` strings beyond `<|im_end|>`/eos, logprobs, function calling, model download.
 
@@ -91,13 +81,14 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$HOME/.local/clang18/bin/clang
 export MODEL=$HOME/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf
 
-blood pkg lock
+export BLOOD_THREADS=4 BLOOD_CPU=native
+blood pkg fetch
 blood check
-blood test                      # 20/20 native tests
-blood build bloodinfer.main -o bloodinfer
+blood test                      # native suite
+blood build bloodinfer.main --release --opt 3 -o bloodinfer
 ```
 
-CLI (numbers below are real output on this host):
+Historical CLI examples from the scalar build follow. Current JSON output also counts decode steps.
 
 ```sh
 $ ./bloodinfer info --model $MODEL
@@ -153,7 +144,7 @@ and 0 for generate; optional `top_k`, `top_p`, `seed`, `repetition_penalty` are 
 `{"code":"...","message":"..."}` with 400 for bad JSON / empty messages / >64 messages, 404 unknown
 route, 405 wrong method.
 
-Curl transcript (real server on :8116):
+Original scalar server transcript before the streaming change
 
 ```sh
 $ curl -s http://127.0.0.1:8116/api/health
@@ -172,13 +163,8 @@ data: {"token":"!","id":0}
 data: {"done":true,"tokens":2,"tok_s":1.4022847800331115,"ms":1426.243819,"prompt_tokens":35,"ctx":2048,"prefill_ms":25690.146013,"ttft_ms":26392.363894,"text":"Hello!"}
 ```
 
-```
-HTTP/1.1 200 OK
-Cache-Control: no-cache
-X-Accel-Buffering: no
-Content-Type: text/event-stream
-Content-Length: 234
-```
+The live server now sends chunked HTTP/1.1. Run the [socket test](bench/cpu/stream_check.py)
+to record arrival times. A token fragment may be empty until a complete UTF-8 character arrives.
 
 ## Architecture
 
@@ -201,7 +187,7 @@ Content-Length: 234
 │ pkg/gguf     inspect_strict, KvIter, find_tensor, block_layout, tensor spans   │
 │ std.bytes / std.f32 / std.f16 / std.text / std.sync / std.perf                 │
 └────────────────────────────────────────────────────────────────────────────────┘
-          │ server.blood: http.App layer over Shared<Mutex<ServerState>>         │
+          │ stream.blood: live Exchange over Shared<Mutex<ServerState>>         │
           ▼                                                                       ▼
    POST /api/chat (SSE body)   POST /api/generate   GET /api/{health,models,stats}
           │
@@ -209,25 +195,18 @@ Content-Length: 234
    web_ui.blood: inline dark chat UI (fetch ReadableStream + SSE parser, no CDN)
 ```
 
-The engine modules (`bpe.blood`, `model.blood`, `infer.blood`, `sample.blood`, `chat.blood`) are
-effect-free except `load` (`std.sys.Fs`); the CLI and HTTP layer own the effects.
+The CLI and live handler provide the Blood task pool. Inference borrows model bytes for
+the duration of each synchronous computation.
 `docs/ARCHITECTURE.md` has the full design (GGUF layout, dequant formulas, RoPE/GQA math, tokenizer
 pipeline, server state, performance notes, limitations).
 
 ## Tests
 
-```
-$ blood test
-ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
-
-$ blood test --engine vm
-listed=0 picked=20 executed=10 passed=10 failed=0 skipped=0 refused=10   # 10 need file I/O / host effects
-
-$ blood check
-ok: check
-
-$ blood lint
-42 warnings (advisory, exit 1)
+```sh
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release
+python3 bench/cpu/stream_check.py ./bloodinfer "$MODEL" --qwen
 ```
 
 Coverage: `bpe.blood` (byte table round-trip, tiny-vocab merge/decode, empty string),
@@ -238,7 +217,7 @@ tiny-model positions ≤ 1e-4 vs numpy oracle; KV-cache reuse equals fresh forwa
 `chat.blood` (ChatML exact strings), `server_tests.blood` (UI, health/models/stats, generate,
 SSE chat, 400s, 404/405) using `provide { App(...) } { http.call(...) }` with the tiny model.
 
-## Benchmark
+## Historical scalar benchmark
 
 Measured on this host: **AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM**, Linux
 6.8.0-163-generic x86_64, Python 3.14.9 (numpy 2.6.0), Blood 0.0.28, single-threaded. Reproduce with
@@ -255,20 +234,13 @@ methodology in `bench/results.json`).
 | Tokenizer 100 KB encode (33 670 tokens) | 116.7 ms | 224.2 ms (Python oracle, load excluded) |
 | Tokenizer ids match on 41 strings | 41/41 | oracle = `bench/tokenizer_oracle.py` |
 
-Where Blood loses: on the real model per-token math numpy's cached-weight BLAS matmul is **5.3x
-faster** than Blood's scalar dequantising `matvec` (145 ms vs ~765 ms/token); prefill is worse still
-because the 33 prompt tokens are processed one at a time (~25 s). Blood wins on tiny-model per-token
-(13x faster than numpy's Python/einsum overhead) and on tokenizer encode (1.9x faster). The 100 KB
-tokenizer encode is dominated by binary searches per merge in `bpe_piece`.
-Both sides run the same algorithms; the numpy baseline dequantises the Q4_0/Q8_0 weights once per
-process (cached in memory) while Blood dequantises inside every `matvec` (no extra 428 MB copy).
+The original runs used different workloads. The NumPy baseline dequantised the weights once
+per process and timed a forward at position zero. Blood evaluated a ChatML prompt followed
+by greedy generation. Use the fixed-ID replay for a matched decode comparison.
 
 ## Roadmap
 
-- Chunked SSE via `http.Exchange` `Outcome.Pull`/`Sse` (per-token flush) and abort handling.
-- Faster matvec: 4-row blocking, unrolled Q4_0/Q8_0 inner loops, `std.simd` f32x8, optional
-  multi-threaded rows; target ≥ numpy's 6.9 tok/s.
-- KV-cache reuse for shared prompt prefixes across requests; batch prompt prefill.
-- Exact Qwen2 pre-tokenizer regex; byte-fallback tokens; incremental UTF-8 SSE decoding.
-- More samplers (min-p, typical), seed from Clock for non-reproducible UIs, stop strings.
-- Benchmark harness hooking a second model (e.g. a larger quant) and `mmap` loading.
+- Benchmark batched prefill and row-interleaved quantised layouts with exact-order tests.
+- Compare long-context decode, wider model sizes and additional quantisation types.
+- Investigate a worker lane for simultaneous requests and cancellation during prefill.
+- Improve pre-tokenisation parity with upstream Qwen.

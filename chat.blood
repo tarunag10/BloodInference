@@ -36,6 +36,7 @@ pub struct Gen {
     rng: Rng,
     recent: Vec<u32>,
     pub count: u64,
+    reused: u64,
     max_new: u64,
     eos: u32,
     done: bool,
@@ -43,26 +44,51 @@ pub struct Gen {
 }
 
 /// Prefills `prompt` into a fresh KV cache and prepares sampling.
-pub fn Gen.begin(m: Model, prompt: Vec<u32>, params: SampleParams, max_new: u64, ctx: u64) -> Gen {
-    let s: Session = Session.new(m, ctx)
+pub fn Gen.begin(m: Model, prompt: Vec<u32>, params: SampleParams, max_new: u64, ctx: u64) -> Gen needs { std.tasks.Tasks } {
+    Gen.resume(m, m.bytes(), prompt, params, max_new, Session.new(m, ctx))
+}
+
+/// Same immutable model only. Recompute the final prompt position even on
+/// exact/shorter hits, since logits refer to the previous sequence's tail.
+fn Gen.resume(m: Model, buf: [u8], prompt: Vec<u32>, params: SampleParams, max_new: u64, move s: Session) -> Gen needs { std.tasks.Tasks } {
+    let ctx = s.ctx
     let recent: Vec<u32> = Vec.new<u32>()
     let cap: u64 = if ctx > 2u64 { ctx - 1u64 } else { 1u64 }
     let n: u64 = prompt.len()
     let start: u64 = if n > cap { n - cap } else { 0u64 }
-    for i in start..n {
-        if !s.step(m, prompt[i]) { break }
+    let reused = 0u64
+    while reused < s.pos && start + reused + 1 < n && s.history[reused] == prompt[start + reused] {
+        reused += 1
+    }
+    s.pos = reused
+    let done = n == 0 || ctx == 0
+    for i in start + reused..n {
+        if !s.compute(m, buf, prompt[i], i + 1 == n) {
+            done = true
+            break
+        }
     }
     // Seed repetition context with the tail of the prompt (up to 32 ids).
     let from: u64 = if n > 32u64 { n - 32u64 } else { 0u64 }
     for i in from..n {
         recent.push(prompt[i])
     }
-    Gen { s, rng: Rng.seed(params.seed), recent, count: 0u64, max_new, eos: m.eos, done: false, params }
+    Gen { s, rng: Rng.seed(params.seed), recent, count: 0u64, max_new, eos: m.eos, done, reused, params }
 }
 
 /// Samples the next token and advances the KV cache. Returns `None` at max_new or eos.
-pub fn Gen.next(mut g: Gen, m: Model) -> Option<u32> {
+pub fn Gen.next(mut g: Gen, m: Model) -> Option<u32> needs { std.tasks.Tasks } {
+    g.next_from(m, m.bytes())
+}
+
+/// Advance the previous sample only when the caller requests more output.
+/// This lets a streaming consumer see token one immediately after sampling.
+fn Gen.next_from(mut g: Gen, m: Model, buf: [u8]) -> Option<u32> needs { std.tasks.Tasks } {
     if g.done || g.count >= g.max_new { return .None }
+    if g.count > 0 && !g.s.compute(m, buf, g.recent[g.recent.len() - 1], true) {
+        g.done = true
+        return .None
+    }
     let id: u32 = sample(g.params, g.s.logits.view_of(), g.recent.view_of(), mut g.rng)
     if id == g.eos {
         g.done = true
@@ -73,12 +99,6 @@ pub fn Gen.next(mut g: Gen, m: Model) -> Option<u32> {
         let _ = g.recent.try_remove(0u64)
     }
     g.count += 1u64
-    if g.count < g.max_new {
-        if !g.s.step(m, id) {
-            g.done = true
-        }
-    }
-    g.done = g.done || g.count >= g.max_new
     .Some(id)
 }
 

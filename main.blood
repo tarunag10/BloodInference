@@ -3,7 +3,7 @@ namespace bloodinfer
 const DEFAULT_CTX: u64 = 2048
 
 priv fn usage() -> str {
-    "usage: bloodinfer <command> [flags]\n\ncommands:\n  info --model PATH                      metadata, tensors, tokenizer stats as JSON\n  tokenize --model PATH \"text\"           token ids for text (JSON)\n  gen --model PATH --prompt \"...\" [--max-new 32] [--temp 0] [--top-k 40] [--top-p 0.9]\n      [--seed 7] [--rep 1.1] [--raw] [--json]   generate text\n  bench --model PATH [--tiny] [--max-new 32]     load/prefill/decode timings as JSON\n  serve --model PATH [--port 8116]       HTTP API + chat UI\n  help\n"
+    "usage: bloodinfer <command> [flags]\n\ncommands:\n  info --model PATH                      metadata, tensors, tokenizer stats as JSON\n  tokenize --model PATH \"text\"           token ids for text (JSON)\n  gen --model PATH --prompt \"...\" [--max-new 32] [--temp 0] [--top-k 40] [--top-p 0.9]\n      [--seed 7] [--rep 1.1] [--raw] [--json] [--mmap]   generate text\n  bench --model PATH [--tiny] [--max-new 32]     load/prefill/decode timings as JSON\n  serve --model PATH [--port 8116] [--prefix-cache]       HTTP API + chat UI\n  help\n"
 }
 
 priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
@@ -127,17 +127,18 @@ priv fn cmd_tokenize(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-/// Generates text for `prompt_text`. Returns `(text, ids, prefill_ns, decode_ns, ttft_ns)`.
-fn gen_run(m: Model, prompt_text: str, params: SampleParams, max_new: u64, ctx: u64) -> (str, Vec<u32>, u64, u64, u64) {
+/// Generates text for `prompt_text`. Returns `(text, ids, prefill_ns, decode_ns, ttft_ns, steps)`.
+fn gen_run(m: Model, buf: [u8], prompt_text: str, params: SampleParams, max_new: u64, ctx: u64) -> (str, Vec<u32>, u64, u64, u64, u64) needs { std.tasks.Tasks } {
     let prompt: Vec<u32> = m.tok.encode(prompt_text)
     let t0: u64 = std.perf.now_ns()
-    let g: Gen = Gen.begin(m, prompt, params, max_new, ctx)
+    let g: Gen = Gen.resume(m, buf, prompt, params, max_new, Session.new(m, ctx))
     let t1: u64 = std.perf.now_ns()
+    let after_prompt = g.s.pos
     let ids: Vec<u32> = Vec.new<u32>()
     let ttft: u64 = t1
     let first: bool = false
     loop {
-        let tok: Option<u32> = Gen.next(mut g, m)
+        let tok: Option<u32> = g.next_from(m, buf)
         if tok is .Some(id) {
             if !first {
                 ttft = std.perf.now_ns()
@@ -150,10 +151,10 @@ fn gen_run(m: Model, prompt_text: str, params: SampleParams, max_new: u64, ctx: 
     }
     let t2: u64 = std.perf.now_ns()
     let text: str = m.tok.decode(ids)
-    (text, ids, t1 - t0, t2 - t1, ttft - t0)
+    (text, ids, t1 - t0, t2 - t1, ttft - t0, g.s.pos - after_prompt)
 }
 
-priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
     let mp: str = model_path(args)
     if mp.len() == 0 {
         std.sys.Stdio.eprintln("bloodinfer: gen needs --model PATH")
@@ -181,14 +182,28 @@ priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let max_new: u64 = flag_u64(args, "--max-new", 32u64)
     let ctx: u64 = flag_u64(args, "--ctx", DEFAULT_CTX)
     let tload: u64 = std.perf.now_ns()
+    if has_flag(args, "--mmap") {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(mp)) catch {
+            _ => { std.sys.Stdio.eprintln("bloodinfer: mapping failed"); return 1u8 }
+        }
+        defer { let _ = try std.ReadMap.close(move map) }
+        let m = parse_metadata(map.view_of()) catch {
+            _ => { std.sys.Stdio.eprintln("bloodinfer: invalid model"); return 1u8 }
+        }
+        return print_gen(args, m, map.view_of(), prompt, params, max_new, ctx, tload)
+    }
     let m: Model = load(mp) catch {
         _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
     }
+    print_gen(args, m, m.bytes(), prompt, params, max_new, ctx, tload)
+}
+
+priv fn print_gen(args: Vec<str>, m: Model, buf: [u8], prompt: str, params: SampleParams, max_new: u64, ctx: u64, tload: u64) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } {
     let load_ns: u64 = std.perf.now_ns() - tload
-    let (text, ids, prefill_ns, decode_ns, ttft_ns) = gen_run(m, prompt, params, max_new, ctx)
+    let (text, ids, prefill_ns, decode_ns, ttft_ns, steps) = gen_run(m, buf, prompt, params, max_new, ctx)
     let n: u64 = ids.len()
     let ms: f64 = decode_ns.to_f64() / 1_000_000.0
-    let tok_s: f64 = if decode_ns > 0u64 { n.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
+    let tok_s: f64 = if decode_ns > 0u64 { steps.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
     if has_flag(args, "--json") {
         let b: std.text.Builder = std.text.Builder.with_capacity(text.len + 256u64)
         b.push_str("{\"text\":\"")
@@ -198,7 +213,7 @@ priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if i > 0u64 { b.push_str(",") }
             b.push_str("${ids[i].to_u64()}")
         }
-        b.push_str("],\"tokens\":${n},\"prompt_tokens\":${m.tok.encode(prompt).len()},\"tok_s\":${tok_s},\"ms\":${ms},\"load_ms\":${load_ns.to_f64() / 1_000_000.0},\"prefill_ms\":${prefill_ns.to_f64() / 1_000_000.0},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0}}\n")
+        b.push_str("],\"tokens\":${n},\"decode_steps\":${steps},\"prompt_tokens\":${m.tok.encode(prompt).len()},\"tok_s\":${tok_s},\"ms\":${ms},\"load_ms\":${load_ns.to_f64() / 1_000_000.0},\"prefill_ms\":${prefill_ns.to_f64() / 1_000_000.0},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0}}\n")
         std.sys.Stdio.write_out(b.finish()) ?? ()
     } else {
         std.sys.Stdio.write_out("${text}\n") ?? ()
@@ -208,7 +223,7 @@ priv fn cmd_gen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Measures load, prefill and decode (greedy) and returns one JSON object.
-pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str needs { std.sys.Fs } {
+pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str needs { std.tasks.Tasks, std.sys.Fs } {
     let tload: u64 = std.perf.now_ns()
     let m: Model = try { load(mp)? } catch { _ => return "{\"error\":\"load_failed\"}" }
     let load_ns: u64 = std.perf.now_ns() - tload
@@ -218,6 +233,7 @@ pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str ne
     let g: Gen = Gen.begin(m, prompt, params, max_new, ctx)
     let prefill_ns: u64 = std.perf.now_ns() - t1
     let t2: u64 = std.perf.now_ns()
+    let after_prompt = g.s.pos
     let first_ns: u64 = 0u64
     let n: u64 = 0u64
     loop {
@@ -230,12 +246,13 @@ pub fn bench_report(mp: str, prompt_text: str, max_new: u64, ctx: u64) -> str ne
         }
     }
     let decode_ns: u64 = std.perf.now_ns() - t2
-    let tok_s: f64 = if decode_ns > 0u64 { n.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
+    let steps = g.s.pos - after_prompt
+    let tok_s: f64 = if decode_ns > 0u64 { steps.to_f64() / (decode_ns.to_f64() / 1_000_000_000.0) } else { 0.0 }
     let ttft_ns: u64 = prefill_ns + first_ns
-    "{\"model\":\"${json_escape(mp)}\",\"arch\":\"${m.arch}\",\"layers\":${m.n_layer},\"embd\":${m.n_embd},\"vocab\":${m.vocab},\"prompt_tokens\":${prompt.len()},\"new_tokens\":${n},\"load_ns\":${load_ns},\"prefill_ns\":${prefill_ns},\"decode_ns\":${decode_ns},\"ttft_ns\":${ttft_ns},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0},\"decode_tok_s\":${tok_s}}"
+    "{\"model\":\"${json_escape(mp)}\",\"arch\":\"${m.arch}\",\"layers\":${m.n_layer},\"embd\":${m.n_embd},\"vocab\":${m.vocab},\"prompt_tokens\":${prompt.len()},\"new_tokens\":${n},\"decode_steps\":${steps},\"load_ns\":${load_ns},\"prefill_ns\":${prefill_ns},\"decode_ns\":${decode_ns},\"ttft_ns\":${ttft_ns},\"ttft_ms\":${ttft_ns.to_f64() / 1_000_000.0},\"decode_tok_s\":${tok_s}}"
 }
 
-priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
     let tiny: bool = has_flag(args, "--tiny")
     let given: str = model_path(args)
     let mp: str = if given.len() == 0 { "bench/tiny.gguf" } else { given }
@@ -253,7 +270,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-priv fn run() -> u8 needs { std.sys.Host } {
+priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host } {
     let args: Vec<str> = std.os.args()
     if args.len() == 0 { return 0u8 }
     let cmd: str = args[0]
@@ -285,7 +302,7 @@ priv fn run() -> u8 needs { std.sys.Host } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run()
     }
 }

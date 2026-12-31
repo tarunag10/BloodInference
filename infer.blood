@@ -49,55 +49,84 @@ pub fn i8_at(buf: [u8], at: u64) -> i8 {
     buf[at].to_i8()
 }
 
-/// Matrix-vector product `y = W * x` dequantising W (Q4_0 / Q8_0 / F32) on the fly.
-pub fn matvec(buf: [u8], t: TensorRef, x: [f32], mut y: [f32]) {
-    let cols: u64 = t.cols
-    if t.qtype == 0u32 {
-        for r in 0..t.rows {
-            let base: u64 = t.off + r * t.row_bytes
-            let acc: f32 = 0.0
-            for c in 0..cols {
-                acc += x[c] * std.f32.from_bits(std.bytes.load_u32_le(buf, base + c * 4u64))
-            }
-            y[r] = acc
-        }
-    } else if t.qtype == 2u32 {
-        let nb: u64 = cols / 32u64
-        for r in 0..t.rows {
-            let base: u64 = t.off + r * t.row_bytes
-            let sum: f32 = 0.0
+/// Compile to vector multiplies, then fold in scalar reference order.
+/// Reassociation here changes real-model logits, especially on long traces.
+@inline(always)
+priv fn fold8(acc: f32, v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(v)
+    acc + a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7]
+}
+
+@inline(always)
+priv fn q4_half(q: [u8; 16], i: u64, x: [f32], at: u64) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.from_array([
+        nib(q[i] & 15u8), nib(q[i+1] & 15u8), nib(q[i+2] & 15u8), nib(q[i+3] & 15u8),
+        nib(q[i+4] & 15u8), nib(q[i+5] & 15u8), nib(q[i+6] & 15u8), nib(q[i+7] & 15u8),
+    ])
+    let hi = std.simd.f32x8.from_array([
+        nib(q[i] >> 4u8), nib(q[i+1] >> 4u8), nib(q[i+2] >> 4u8), nib(q[i+3] >> 4u8),
+        nib(q[i+4] >> 4u8), nib(q[i+5] >> 4u8), nib(q[i+6] >> 4u8), nib(q[i+7] >> 4u8),
+    ])
+    lo * std.simd.f32x8.load_slice(x, at) + hi * std.simd.f32x8.load_slice(x, at + 16)
+}
+
+@inline(always)
+priv fn q8_half(q: [i8; 16], i: u64, x: [f32], at: u64) -> simd<f32, 8> {
+    let weights = std.simd.f32x8.from_array([
+        q[i].to_f32(), q[i+1].to_f32(), q[i+2].to_f32(), q[i+3].to_f32(),
+        q[i+4].to_f32(), q[i+5].to_f32(), q[i+6].to_f32(), q[i+7].to_f32(),
+    ])
+    weights * std.simd.f32x8.load_slice(x, at)
+}
+
+priv fn rows(buf: [u8], t: TensorRef, x: [f32], first: u64, mut y: [f32]) {
+    let nb = t.cols / 32u64
+    for r in 0..y.len {
+        let base = t.off + (first + r) * t.row_bytes
+        let sum: f32 = 0.0
+        if t.qtype == 2u32 {
             for b in 0..nb {
-                let at: u64 = base + b * 18u64
-                let d: f32 = f16_at(buf, at)
-                let o: u64 = b * 32u64
-                let acc: f32 = 0.0
-                for j in 0..16u64 {
-                    let qb: u8 = buf[at + 2u64 + j]
-                    acc += nib(qb & 0x0Fu8) * x[o + j] + nib(qb >> 4u8) * x[o + 16u64 + j]
-                }
-                sum += acc * d
+                let at = base + b * 18u64
+                let q = std.simd.u8x16.to_array(std.simd.u8x16.load(buf, at + 2))
+                let a = q4_half(q, 0, x, b * 32)
+                let c = q4_half(q, 8, x, b * 32 + 8)
+                sum += fold8(fold8(0.0, a), c) * f16_at(buf, at)
             }
-            y[r] = sum
-        }
-    } else if t.qtype == 8u32 {
-        let nb: u64 = cols / 32u64
-        for r in 0..t.rows {
-            let base: u64 = t.off + r * t.row_bytes
-            let sum: f32 = 0.0
+        } else if t.qtype == 8u32 {
             for b in 0..nb {
-                let at: u64 = base + b * 34u64
-                let d: f32 = f16_at(buf, at)
-                let o: u64 = b * 32u64
-                let acc: f32 = 0.0
-                for j in 0..32u64 {
-                    acc += i8_at(buf, at + 2u64 + j).to_f32() * x[o + j]
-                }
-                sum += acc * d
+                let at = base + b * 34u64
+                let q = std.simd.i8x16.to_array(std.simd.i8x16.load(buf, at + 2))
+                let z = std.simd.i8x16.to_array(std.simd.i8x16.load(buf, at + 18))
+                let o = b * 32
+                let a = fold8(0.0, q8_half(q, 0, x, o))
+                let c = fold8(a, q8_half(q, 8, x, o + 8))
+                let e = fold8(c, q8_half(z, 0, x, o + 16))
+                sum += fold8(e, q8_half(z, 8, x, o + 24)) * f16_at(buf, at)
             }
-            y[r] = sum
+        } else if t.qtype == 0u32 {
+            let end = t.cols - t.cols % 8u64
+            for b in 0..end / 8u64 {
+                let w = std.simd.f32x8.load(buf, base + b * 32)
+                sum = fold8(sum, w * std.simd.f32x8.load_slice(x, b * 8))
+            }
+            for c in end..t.cols {
+                sum += x[c] * std.f32.from_bits(std.bytes.load_u32_le(buf, base + c * 4))
+            }
         }
+        y[r] = sum
+    }
+}
+
+/// Each output row has exactly one writer and independent accumulation.
+pub fn matvec(buf: [u8], t: TensorRef, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if t.rows >= 128 && t.cols >= 256 && width > 1 {
+        let chunk = (t.rows - 1) / (width * 2) + 1
+        std.tasks.par_for_chunks_mut(mut y[0..t.rows], chunk, |i: u64, mut part: [f32]| -> () {
+            rows(buf, t, x, i * chunk, mut part)
+        })
     } else {
-        for r in 0..t.rows { y[r] = 0.0 }
+        rows(buf, t, x, 0, mut y[0..t.rows])
     }
 }
 
@@ -143,6 +172,7 @@ pub struct Session {
     v: Vec<Vec<f32>>,
     x: Vec<f32>,
     h: Vec<f32>,
+    norm: Vec<f32>,
     q: Vec<f32>,
     kcur: Vec<f32>,
     vcur: Vec<f32>,
@@ -156,6 +186,7 @@ pub struct Session {
     sin_t: Vec<f32>,
     pub logits: Vec<f32>,
     pub last_token: u32,
+    history: Vec<u32>,
 }
 
 /// Allocates a KV cache for `ctx` positions and the scratch buffers for `m`.
@@ -173,6 +204,7 @@ pub fn Session.new(m: Model, ctx: u64) -> Session {
         k,
         v,
         x: Vec.filled<f32>(m.n_embd, 0.0),
+        norm: Vec.filled<f32>(m.n_embd, 0.0),
         h: Vec.filled<f32>(m.n_embd, 0.0),
         q: Vec.filled<f32>(m.n_embd, 0.0),
         kcur: Vec.filled<f32>(kv_dim, 0.0),
@@ -187,6 +219,7 @@ pub fn Session.new(m: Model, ctx: u64) -> Session {
         sin_t: Vec.filled<f32>(m.head_dim / 2u64, 0.0),
         logits: Vec.filled<f32>(m.vocab, 0.0),
         last_token: 0u32,
+        history: Vec.filled<u32>(ctx, 0u32),
     }
 }
 
@@ -197,10 +230,18 @@ pub fn Session.reset(mut s: Session) {
 
 /// Runs one transformer step for `token` at `s.pos`, updating the KV cache and `s.logits`.
 /// Returns `false` when the context is full.
-pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool {
+pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool needs { std.tasks.Tasks } {
+    s.advance(m, token, true)
+}
+
+/// Intermediate prompt positions populate KV without projecting the vocabulary.
+fn Session.advance(mut s: Session, m: Model, token: u32, project: bool) -> bool needs { std.tasks.Tasks } {
+    s.compute(m, m.bytes(), token, project)
+}
+
+fn Session.compute(mut s: Session, m: Model, buf: [u8], token: u32, project: bool) -> bool needs { std.tasks.Tasks } {
     if s.pos >= s.ctx { return false }
     if token.to_u64() >= m.vocab { s.last_token = token; return false }
-    let buf: [u8] = m.buf.view_of()
     let n_embd: u64 = m.n_embd
     let hd: u64 = m.head_dim
     let half: u64 = hd / 2u64
@@ -226,9 +267,8 @@ pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool {
     for l in 0..m.n_layer {
         let ly: Layer = m.layers[l]
         // attention norm
-        let wnorm: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
-        dequant_row(buf, ly.attn_norm, 0u64, mut wnorm.view_of_mut())
-        rmsnorm(s.x.view_of(), wnorm.view_of(), m.rms_eps, mut s.h.view_of_mut())
+        dequant_row(buf, ly.attn_norm, 0u64, mut s.norm.view_of_mut())
+        rmsnorm(s.x.view_of(), s.norm.view_of(), m.rms_eps, mut s.h.view_of_mut())
         // q, k, v projections (+ optional Qwen2 bias)
         matvec(buf, ly.wq, s.h.view_of(), mut s.q.view_of_mut())
         add_bias(buf, ly.bq, mut s.q.view_of_mut())
@@ -288,9 +328,8 @@ pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool {
         matvec(buf, ly.wo, s.att.view_of(), mut s.o.view_of_mut())
         for i in 0..n_embd { s.x[i] += s.o[i] }
         // SwiGLU MLP
-        let wfn: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
-        dequant_row(buf, ly.ffn_norm, 0u64, mut wfn.view_of_mut())
-        rmsnorm(s.x.view_of(), wfn.view_of(), m.rms_eps, mut s.h.view_of_mut())
+        dequant_row(buf, ly.ffn_norm, 0u64, mut s.norm.view_of_mut())
+        rmsnorm(s.x.view_of(), s.norm.view_of(), m.rms_eps, mut s.h.view_of_mut())
         matvec(buf, ly.wgate, s.h.view_of(), mut s.gate.view_of_mut())
         matvec(buf, ly.wup, s.h.view_of(), mut s.up.view_of_mut())
         for i in 0..m.n_ff {
@@ -302,12 +341,12 @@ pub fn Session.step(mut s: Session, m: Model, token: u32) -> bool {
         for i in 0..n_embd { s.x[i] += s.o[i] }
     }
 
-    // 3. Final norm + logits.
-    let wout: Vec<f32> = Vec.filled<f32>(n_embd, 0.0)
-    dequant_row(buf, m.out_norm, 0u64, mut wout.view_of_mut())
-    rmsnorm(s.x.view_of(), wout.view_of(), m.rms_eps, mut s.h.view_of_mut())
-    matvec(buf, m.out_w, s.h.view_of(), mut s.logits.view_of_mut())
-
+    if project {
+        dequant_row(buf, m.out_norm, 0u64, mut s.norm.view_of_mut())
+        rmsnorm(s.x.view_of(), s.norm.view_of(), m.rms_eps, mut s.h.view_of_mut())
+        matvec(buf, m.out_w, s.h.view_of(), mut s.logits.view_of_mut())
+    }
+    s.history[pos] = token
     s.pos = pos + 1u64
     s.last_token = token
     true
@@ -327,7 +366,7 @@ pub fn argmax(xs: [f32]) -> u32 {
 }
 
 /// Runs `ids` through the model and returns the greedy next token after the last one.
-pub fn Session.greedy_next(mut s: Session, m: Model, ids: Vec<u32>) -> u32 {
+pub fn Session.greedy_next(mut s: Session, m: Model, ids: Vec<u32>) -> u32 needs { std.tasks.Tasks } {
     for id in ids {
         if !s.step(m, id) { break }
     }
@@ -335,7 +374,7 @@ pub fn Session.greedy_next(mut s: Session, m: Model, ids: Vec<u32>) -> u32 {
 }
 
 /// Token ids produced by greedy decoding for `prompt` up to `max_new` tokens (stops at eos).
-pub fn Session.generate_greedy(mut s: Session, m: Model, prompt: Vec<u32>, max_new: u64) -> Vec<u32> {
+pub fn Session.generate_greedy(mut s: Session, m: Model, prompt: Vec<u32>, max_new: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     let out: Vec<u32> = Vec.new<u32>()
     let mut_next: u32 = 0
     let n: u64 = prompt.len()

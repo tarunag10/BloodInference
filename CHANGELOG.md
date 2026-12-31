@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Vectorise Q4_0, Q8_0 and F32 projections with ordered accumulation and parallel rows.
+- Reuse scratch space and skip intermediate prompt vocabulary projections.
+- Add generation with a read-only mapping, incremental HTTP chat and opt-in prefix reuse.
+- Count actual post-prompt forwards and add the fixed-ID CPU comparison under `bench/cpu`.
+
 ## 2.0.0
 
 - Rebuilt as a real local LLM inference engine in Blood 0.0.28: GGUF loader via `pkg/gguf`

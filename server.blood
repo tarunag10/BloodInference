@@ -79,15 +79,18 @@ struct Stats {
 
 /// Server state behind one mutex: the loaded model and running counters.
 pub struct ServerState {
+    active: Option<Flight>,
+    cached: Option<Session>,
     pub model: Model,
     pub model_id: str,
     pub requests: u64,
     pub tokens_generated: u64,
     pub gen_ns: u64,
+    steps: u64,
 }
 
 pub fn ServerState.new(move model: Model, move model_id: str) -> ServerState {
-    ServerState { model, model_id, requests: 0u64, tokens_generated: 0u64, gen_ns: 0u64 }
+    ServerState { steps: 0, active: .None, cached: .None, model, model_id, requests: 0u64, tokens_generated: 0u64, gen_ns: 0u64 }
 }
 
 struct ChatOut {
@@ -97,15 +100,17 @@ struct ChatOut {
     prompt_tokens: u64,
     prefill_ns: u64,
     decode_ns: u64,
+    steps: u64,
     ttft_ns: u64,
 }
 
-fn run_chat(m: Model, msgs: Vec<Msg>, params: SampleParams, max_tokens: u64, ctx: u64) -> ChatOut {
+fn run_chat(m: Model, msgs: Vec<Msg>, params: SampleParams, max_tokens: u64, ctx: u64) -> ChatOut needs { std.tasks.Tasks } {
     let prompt_text: str = chatml(msgs)
     let prompt: Vec<u32> = m.tok.encode(prompt_text)
     let t0: u64 = std.perf.now_ns()
     let g: Gen = Gen.begin(m, prompt, params, max_tokens, ctx)
     let t1: u64 = std.perf.now_ns()
+    let after_prompt = g.s.pos
     let ids: Vec<u32> = Vec.new<u32>()
     let ttft: u64 = t1
     let first: bool = false
@@ -129,6 +134,7 @@ fn run_chat(m: Model, msgs: Vec<Msg>, params: SampleParams, max_tokens: u64, ctx
         prompt_tokens: prompt.len(),
         prefill_ns: t1 - t0,
         decode_ns: t2 - t1,
+        steps: g.s.pos - after_prompt,
         ttft_ns: ttft - t0,
     }
 }
@@ -151,7 +157,7 @@ fn build_sse(m: Model, out: ChatOut) -> str {
     let ms: f64 = out.decode_ns.to_f64() / 1_000_000.0
     let prompt_ms: f64 = out.prefill_ns.to_f64() / 1_000_000.0
     let ttft_ms: f64 = out.ttft_ns.to_f64() / 1_000_000.0
-    b.push_str("data: {\"done\":true,\"tokens\":${out.tokens},\"tok_s\":${tok_s_of(out.tokens, out.decode_ns)},\"ms\":${ms},\"prompt_tokens\":${out.prompt_tokens},\"ctx\":${CHAT_CTX},\"prefill_ms\":${prompt_ms},\"ttft_ms\":${ttft_ms},\"text\":\"")
+    b.push_str("data: {\"done\":true,\"tokens\":${out.tokens},\"tok_s\":${tok_s_of(out.steps, out.decode_ns)},\"ms\":${ms},\"prompt_tokens\":${out.prompt_tokens},\"ctx\":${CHAT_CTX},\"prefill_ms\":${prompt_ms},\"ttft_ms\":${ttft_ms},\"text\":\"")
     b.push_str(json_escape(out.text))
     b.push_str("\"}\n\n")
     b.finish()
@@ -179,7 +185,7 @@ priv fn sse_response(move body: str) -> http.Response {
         .with_header("X-Accel-Buffering", "no")
 }
 
-fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Request) -> http.Response {
+fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Request) -> http.Response needs { std.tasks.Tasks } {
     match req.route_id() {
         0u32 => http.Response.text(200, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
         1u32 => {
@@ -207,7 +213,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Reque
         }
         3u32 => {
             let st: Stats = std.sync.Shared.with_mutex(state, { s =>
-                Stats { requests: s.requests, tokens_generated: s.tokens_generated, total_gen_ns: s.gen_ns, avg_tok_s: tok_s_of(s.tokens_generated, s.gen_ns) }
+                Stats { requests: s.requests, tokens_generated: s.tokens_generated, total_gen_ns: s.gen_ns, avg_tok_s: tok_s_of(s.steps, s.gen_ns) }
             })
             http.Response.json(200, st)
         }
@@ -235,6 +241,7 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Reque
                 s.requests += 1u64
                 s.tokens_generated += out.tokens
                 s.gen_ns += out.decode_ns
+                s.steps += out.steps
                 build_sse(s.model, out)
             })
             sse_response(move body)
@@ -260,10 +267,11 @@ fn dispatch(state: std.sync.Shared<std.sync.Mutex<ServerState>>, req: http.Reque
                 s.requests += 1u64
                 s.tokens_generated += out.tokens
                 s.gen_ns += out.decode_ns
+                s.steps += out.steps
                 GenResponse {
                     text: out.text.clone(),
                     tokens: out.tokens,
-                    tok_s: tok_s_of(out.tokens, out.decode_ns),
+                    tok_s: tok_s_of(out.steps, out.decode_ns),
                     ms: out.decode_ns.to_f64() / 1_000_000.0,
                     prompt_tokens: out.prompt_tokens,
                     prefill_ms: out.prefill_ns.to_f64() / 1_000_000.0,
@@ -286,7 +294,7 @@ fn make_shared(move model: Model, move model_id: str) -> std.sync.Shared<std.syn
 }
 
 /// `http.App` layer: owns the model and serves the JSON API, SSE chat and inline UI.
-pub layer App(move model: Model, move model_id: str): http.App {
+pub layer App(move model: Model, move model_id: str): http.App needs { std.tasks.Tasks } {
     let state: std.sync.Shared<std.sync.Mutex<ServerState>> = make_shared(model, model_id)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -323,7 +331,7 @@ fn basename_of(p: str) -> str {
 }
 
 /// `serve` subcommand: loads `--model`, then serves HTTP until killed.
-pub fn serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } {
+pub fn serve_cmd(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host } {
     let mp: str = arg_value(args, "--model", "")
     if mp.len() == 0 {
         std.sys.Stdio.eprintln("bloodinfer: serve needs --model PATH")
@@ -340,10 +348,11 @@ pub fn serve_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let load_ns: u64 = std.perf.now_ns() - t0
     let id: str = basename_of(mp)
     std.sys.Stdio.eprintln("bloodinfer: loaded ${mp} in ${load_ns.to_f64() / 1_000_000.0} ms (${m.n_layer} layers, ${m.vocab} vocab)")
-    provide { App(move m, move id) } {
+    let reuse = has_flag(args, "--prefix-cache")
+    provide { Live(move m, move id, reuse), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         std.sys.Stdio.eprintln("bloodinfer: serving http://127.0.0.1:${port.to_u16()}  (UI at /, API at /api/*)")
         try {
-            http.serve(port.to_u16())?
+            http.serve_exchange(port.to_u16(), http.ServeOptions { tick_ms: .Some(5u64) })?
             0u8
         } catch {
             _ => {
