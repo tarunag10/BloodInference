@@ -9,6 +9,7 @@ struct Expected {
 priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
     let m: f32 = 0.0
     for i in 0..a.len {
+        assert std.f32.is_finite(a[i]) && std.f32.is_finite(b[i])
         let d: f32 = a[i] - b[i]
         let ad: f32 = if d < 0.0 { 0.0 - d } else { d }
         if ad > m { m = ad }
@@ -19,7 +20,7 @@ priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
 /// The correctness anchor: Blood forward logits match the numpy oracle (bench/tiny_oracle.py)
 /// for every prompt position within 1e-4.
 test "tiny model logits match numpy oracle within 1e-4" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         let txt: str = std.sys.Fs.read_text("bench/tiny_expected.json") catch { _ => { assert false; return } }
         let exp: Expected = std.json.decode<Expected>(txt) catch { _ => { assert false; return } }
@@ -43,7 +44,7 @@ test "tiny model logits match numpy oracle within 1e-4" {
 
 /// KV-cache correctness: incremental logits with the cache equal a fresh forward per prefix.
 test "kv cache reuse equals fresh forward for a 3-token prompt" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         let ids: Vec<u32> = [3u32, 7u32, 11u32]
         let cached: Session = Session.new(m, 16u64)
@@ -59,5 +60,65 @@ test "kv cache reuse equals fresh forward for a 3-token prompt" {
         let _ = cached.step(m, argmax(got.view_of()))
         let _ = fresh.step(m, argmax(got.view_of()))
         assert max_abs_diff(cached.logits.view_of(), fresh.logits.view_of()) <= 0.00001
+    }
+}
+
+test "cache rewind matches cold logits on exact, shorter, diverging and trimmed prompts" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let m = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        let prompts: Vec<Vec<u32>> = [[1, 2, 3], [1, 2, 3], [1, 2], [1, 4, 5], [6, 1, 4, 5, 7], [2, 3]]
+        let expected: Vec<u64> = [0, 2, 1, 1, 3, 0]
+        let s = Session.new(m, 5)
+        for i in 0..prompts.len() {
+            let g = Gen.resume(m, m.bytes(), prompts[i], SampleParams.greedy(), 3, move s)
+            let cold = Gen.begin(m, prompts[i], SampleParams.greedy(), 3, 5)
+            assert g.reused == expected[i]
+            for j in 0..m.vocab {
+                assert g.s.logits[j] == cold.s.logits[j]
+            }
+            assert g.next(m) == cold.next(m)
+            assert g.next(m) == cold.next(m)
+            s = move g.s
+        }
+        s.reset()
+        assert !s.step(m, 32u32)
+        assert s.pos == 0
+        for _ in 0..5u64 { assert s.step(m, 1u32) }
+        assert !s.step(m, 1u32)
+        assert s.pos == 5
+    }
+}
+
+test "mapped model and owned model produce identical step logits" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let path = "bench/tiny.gguf"
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => { assert false; return } }
+        defer { let _ = try std.ReadMap.close(move map) }
+        let mapped = parse_metadata(map.view_of()) catch { _ => { assert false; return } }
+        let owned = load(path) catch { _ => { assert false; return } }
+        let a = Session.new(mapped, 4)
+        let b = Session.new(owned, 4)
+        for id in [1u32, 5u32, 9u32, 3u32] {
+            assert a.compute(mapped, map.view_of(), id, true)
+            assert b.step(owned, id)
+            for j in 0..mapped.vocab { assert a.logits[j] == b.logits[j] }
+        }
+    }
+}
+
+test "first sample requires no extra forward and exhausted sessions stop" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let m = load("bench/tiny.gguf") catch { _ => { assert false; return } }
+        let prompt: Vec<u32> = [1, 5, 9, 3]
+        let g = Gen.begin(m, prompt, SampleParams.greedy(), 1, 5)
+        assert g.next(m) == .Some(28u32)
+        assert g.s.pos == 4
+        assert g.next(m).is_none()
+        let none = Gen.begin(m, prompt, SampleParams.greedy(), 0, 5)
+        assert none.next(m).is_none()
+        let empty = Gen.begin(m, Vec.new<u32>(), SampleParams.greedy(), 1, 5)
+        assert empty.next(m).is_none()
+        let bad = Gen.begin(m, [32u32], SampleParams.greedy(), 1, 5)
+        assert bad.next(m).is_none()
     }
 }

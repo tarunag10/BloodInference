@@ -1,0 +1,50 @@
+namespace bloodinfer
+
+// This driver is compiled separately with each engine. Input is a fixed
+// teacher-forced trace, including the original 10 decoded IDs.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 3u64 { return 2u8 }
+        let prompt = std.json.decode<Vec<u32>>(a[1]) catch { _ => return 2u8 }
+        let trace = std.json.decode<Vec<u32>>(a[2]) catch { _ => return 2u8 }
+        if prompt.len() == 0 || trace.len() == 0 || prompt.len() + trace.len() > 2048 { return 2u8 }
+        let m = load(a[0]) catch { _ => return 1u8 }
+        let s = Session.new(m, 2048u64)
+        if !s.step(m, prompt[0]) { return 1u8 }
+        s.reset()
+        let t0 = std.perf.now_ns()
+        for i in 0..prompt.len() {
+            if !s.step(m, prompt[i]) { return 1u8 }
+        }
+        let pp = std.perf.now_ns() - t0
+        let us = Vec.new<u64>()
+        let tops = Vec.new<u32>()
+        tops.push(argmax(s.logits.view_of()))
+        for id in trace {
+            let t = std.perf.now_ns()
+            if !s.step(m, id) { return 1u8 }
+            us.push(std.perf.now_ns() - t)
+            tops.push(argmax(s.logits.view_of()))
+        }
+        let b = std.text.Builder.with_capacity(4096u64)
+        b.push_str("{\"prefill_ns\":${pp},\"steps_ns\":[")
+        for i in 0..us.len() {
+            if i > 0 { b.push_str(",") }
+            b.push_str("${us[i]}")
+        }
+        b.push_str("],\"top\":[")
+        for i in 0..tops.len() {
+            if i > 0 { b.push_str(",") }
+            b.push_str("${tops[i].to_u64()}")
+        }
+        b.push_str("],\"bits\":[")
+        for i in 0..s.logits.len() {
+            if i > 0 { b.push_str(",") }
+            b.push_str("${std.f32.to_bits(s.logits[i]).to_u64()}")
+        }
+        b.push_str("]}\n")
+        std.sys.Stdio.write_out(b.finish()) ?? ()
+        0u8
+    }
+}

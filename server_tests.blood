@@ -1,7 +1,7 @@
 namespace bloodinfer
 
 test "serves the dark chat UI at /" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         provide { App(move m, "tiny.gguf") } {
             let res: http.Response = http.call(.Get, "/")
@@ -15,7 +15,7 @@ test "serves the dark chat UI at /" {
 }
 
 test "health, models and stats report the injected tiny model" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         provide { App(move m, "tiny.gguf") } {
             let h: http.Response = http.call(.Get, "/api/health")
@@ -36,7 +36,7 @@ test "health, models and stats report the injected tiny model" {
 }
 
 test "POST /api/generate returns JSON text and counts, bad bodies 400" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         provide { App(move m, "tiny.gguf") } {
             let body: str = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":4,"temperature":0}"#
@@ -55,7 +55,7 @@ test "POST /api/generate returns JSON text and counts, bad bodies 400" {
 }
 
 test "POST /api/chat returns SSE events ending with done" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         provide { App(move m, "tiny.gguf") } {
             let body: str = r#"{"messages":[{"role":"user","content":"abc"}],"max_tokens":3,"temperature":0}"#
@@ -73,7 +73,7 @@ test "POST /api/chat returns SSE events ending with done" {
 }
 
 test "unknown API route is 404 and wrong method is 405" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let m: Model = load("bench/tiny.gguf") catch { _ => { assert false; return } }
         provide { App(move m, "tiny.gguf") } {
             let missing: http.Response = http.call(.Get, "/api/nope")
@@ -82,4 +82,12 @@ test "unknown API route is 404 and wrong method is 405" {
             assert wrong.status == 405u16
         }
     }
+}
+
+test "stream pieces hold split multibyte sequences until complete" {
+    let pending = Vec.new<u8>()
+    assert stream_piece(mut pending, b"a\xf0\x9f") == "a"
+    assert stream_piece(mut pending, b"\x98") == ""
+    assert stream_piece(mut pending, b"\x80!") == "😀!"
+    assert pending.len() == 0
 }

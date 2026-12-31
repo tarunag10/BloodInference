@@ -1,30 +1,32 @@
 # BloodInference Architecture
 
 BloodInference is a single-binary LLM inference engine in Blood 0.0.28 (`package blood_inference`,
-entry `bloodinfer.main`). File bytes stay in one owned buffer; weight matrices are typed *views* into
-that buffer; the tokenizer and forward pass borrow it. The engine modules are pure (only `load`
-reads the file); the CLI and `http.App` layer own I/O, time and state.
+entry `bloodinfer.main`). Typed tensor references point into one buffer. The CLI supports an
+optional read-only mapping for generation. Inference calls require `std.tasks.Tasks`.
+The CLI provides `PoolTasks` and the live server uses `http.Exchange`.
 
 ## Module map
 
-| File | LOC | Role |
-|---|---|---|
-| `model.blood` | 236 | GGUF load/validate, metadata, tensor views (`TensorRef`, `Layer`), tokenizer construction |
-| `bpe.blood` | 507 | GPT-2 byte-level BPE tokenizer: byte table, pre-tokenizer, merge table, encode/decode, tests |
-| `infer.blood` | 353 | `Session`: f32 activations, KV cache, dequantising `matvec`, RMSNorm, RoPE, GQA attention, SwiGLU, logits |
-| `sample.blood` | 178 | xorshift64 RNG, repetition penalty, temperature, top-k, top-p sampling + tests |
-| `chat.blood` | 103 | ChatML template, incremental `Gen` loop + tests |
-| `main.blood` | 291 | CLI `info`/`tokenize`/`gen`/`bench`/`serve`/`help`, JSON escaping, timing |
-| `server.blood` | 355 | `http.App` layer, routes, request decoding, generation under mutex, SSE body, `serve_cmd` |
-| `web_ui.blood` | 169 | inline dark chat UI (`INDEX_HTML`) |
-| `parity_tests.blood` | 63 | tiny-model logits ≤ 1e-4 vs numpy oracle; KV-cache parity |
-| `tokenizer_tests.blood` | 69 | 41/41 ids vs Python oracle on the 0.5B vocab; specials/unicode |
-| `server_tests.blood` | 85 | HTTP tests via `http.call` with the tiny model injected |
-| `bench/make_tiny_model.py` | 90 | deterministic tiny F32 qwen2 GGUF (2 layers, embd 16, vocab 32) |
-| `bench/tiny_oracle.py` | 183 | numpy forward (F32/Q4_0/Q8_0 dequant) → expected logits JSON |
-| `bench/tokenizer_oracle.py` | 310 | Python reference tokenizer from GGUF tokens/merges → expected ids JSON |
-| `bench/baseline.py` | 81 | numpy per-token forward timing + tokenizer encode timing |
-| `bench/bench.py` | 197 | runs the binary + baselines, median of 3, writes `bench/results.json`, prints table |
+| File | Role |
+|---|---|
+| `model.blood` | GGUF load/validate, metadata, tensor views (`TensorRef`, `Layer`), tokenizer construction |
+| `bpe.blood` | GPT-2 byte-level BPE tokenizer: byte table, pre-tokenizer, merge table, encode/decode, tests |
+| `infer.blood` | `Session`: f32 activations, KV cache, dequantising `matvec`, RMSNorm, RoPE, GQA attention, SwiGLU, logits |
+| `sample.blood` | xorshift64 RNG, repetition penalty, temperature, top-k, top-p sampling + tests |
+| `chat.blood` | ChatML template, incremental `Gen` loop + tests |
+| `main.blood` | CLI `info`/`tokenize`/`gen`/`bench`/`serve`/`help`, JSON escaping, timing |
+| `server.blood` | `http.App` layer, routes, request decoding, generation under mutex, SSE body, `serve_cmd` |
+| `stream.blood` | Live chunked SSE and prefix cache |
+| `kernel_tests.blood` | Scalar reference and exact row tests |
+| `web_ui.blood` | inline dark chat UI (`INDEX_HTML`) |
+| `parity_tests.blood` | tiny-model logits ≤ 1e-4 vs numpy oracle; KV-cache parity |
+| `tokenizer_tests.blood` | 41/41 ids vs Python oracle on the 0.5B vocab; specials/unicode |
+| `server_tests.blood` | HTTP tests via `http.call` with the tiny model injected |
+| `bench/make_tiny_model.py` | deterministic tiny F32 qwen2 GGUF (2 layers, embd 16, vocab 32) |
+| `bench/tiny_oracle.py` | numpy forward (F32/Q4_0/Q8_0 dequant) → expected logits JSON |
+| `bench/tokenizer_oracle.py` | Python reference tokenizer from GGUF tokens/merges → expected ids JSON |
+| `bench/baseline.py` | numpy per-token forward timing + tokenizer encode timing |
+| `bench/bench.py` | runs the binary + baselines, median of 3, writes `bench/results.json`, prints table |
 
 ## Loader (`model.blood`)
 
@@ -46,8 +48,9 @@ reads the file); the CLI and `http.App` layer own I/O, time and state.
 5. Tokenizer strings: `gguf.get_array_info` + `gguf.read_str_span` stream the 151 936 tokens and
    151 387 merges out of the KV arrays without trusting intermediate counts.
 
-No mmap: one read into `Bytes`. Load time ~1.1 s warm (page cache), ~12 s in the Python gguf oracle
-because `gguf` python builds objects per token.
+The `gen --mmap` path parses the same metadata against a borrowed `ReadMap` view.
+The CLI retains the mapping, passes the view down to `Gen.resume` and `next_from`
+and closes it on scope exit. The caller must keep the file immutable.
 
 ## Tokenizer (`bpe.blood`)
 
@@ -139,28 +142,24 @@ with a nonzero seed; `uniform = (next >> 40) / 2^24`. Tie order follows the stab
 and prepends the Qwen2.5 default system prompt only when the first message is not a system message.
 `Gen.begin` creates a `Session(m, ctx)`, prefills the last `ctx-1` prompt ids (truncating from the
 front) and seeds the repetition context with the prompt tail (≤32 ids). `Gen.next` samples from the
-current logits, returns `None` at `max_new` or eos, records the id in `recent` and steps the model
-with it (KV cache reused for every generated token).
+current logits, returns `None` at `max_new` or eos, records the id in `recent` and advances the previous sample on the next call.
+Only the last prompt position needs a vocabulary projection. The session retains one
+normalisation scratch vector and an array of committed token IDs. In opt-in chat reuse,
+the next request compares the trimmed prompt from position zero and rewinds to the
+shared prefix, leaving at least one position to recompute logits. Entries beyond the
+new position are inaccessible to causal attention and overwritten as needed.
 
-## HTTP server (`server.blood`)
+## HTTP server
 
-`layer App(move model: Model, move model_id: str): http.App` holds
-`Shared<Mutex<ServerState>>` where `ServerState { model, model_id, requests, tokens_generated,
-gen_ns }`; the layer is created with `provide { App(move m, move id) }` after `serve_cmd` loads the
-model (and prints load time). Routes: ids 0..5 → `/`, `/api/health`, `/api/models`, `/api/stats`,
-`POST /api/chat`, `POST /api/generate`. `handle` calls `http.unmatched_response` first (404/405),
-then `dispatch`.
-
-Each generation request decodes `ChatRequest` (`messages`, optional `max_tokens`, `temperature`,
-`top_k`, `top_p`, `seed`, `repetition_penalty`), takes the mutex, runs `run_chat` (ChatML encode →
-`Gen` loop → decode), updates counters and releases. `/api/generate` returns `GenResponse` JSON;
-`/api/chat` builds an SSE body: one `data: {"token":...,"id":n}` event per token and a final
-`data: {"done":true,"tokens":n,"tok_s":...,"ms":...,"prompt_tokens":...,"ctx":2048,
-"prefill_ms":...,"ttft_ms":...,"text":"..."}`, returned as `text/event-stream` with
-`Cache-Control: no-cache`, `X-Accel-Buffering: no`. The body is generated before returning, so the
-response is one buffered body (Content-Length) rather than chunked streaming; `http.App`'s
-`Response` cannot be flushed incrementally. Generation is CPU-bound and single-threaded; the model
-mutex serialises requests.
+The live `serve` path uses `Live` in `stream.blood`. `http.Outcome.Pull` owns a flight
+identified by request ID. Each successful pull produces one event and yields with
+`Wait` so bytes reach the reactor. The next pull advances inference. The application
+holds split UTF-8 bytes and returns the full decoded text at completion. A second
+chat receives 503 while a flight is active. Closing an unfinished stream discards
+its session. Only a completed stream can populate the optional single-session cache.
+The mutex is released before each transport write. A slow forward pass or a JSON
+generation can still block this reactor. The older `http.App` adapter remains for
+in-memory callers and retains its buffered response contract.
 
 `web_ui.blood` is the entire UI: header, model select, message log, textarea, Send, temperature and
 max-token inputs, status and prompt-debug lines. JS POSTs to `/api/chat`, reads the body with a
@@ -175,22 +174,7 @@ Manual argv parsing (`std.os.args()`): `flag_value`, `flag_u64`, `flag_f32`, `ha
 and accepts `--file`; `gen` builds a ChatML prompt (or `--raw`), runs `Gen`, prints text + tok/s or
 `--json`; `bench` prints load/prefill/decode/ttft JSON; `serve` delegates to `serve_cmd`.
 
-## Performance notes and losses
+## CPU implementation
 
-- Reference results: `bench/results.json` (AMD EPYC, 8 cores, 23.5 GB RAM, Blood 0.0.28).
-- 0.5B decode 1.31 tok/s vs numpy 6.91 tok/s (145 ms/token). Loss sources: scalar unrolled-by-nothing
-  `matvec` with bounds-checked indexing and no SIMD; dequantisation redone on every token (no
-  converted f32 weight cache); single thread; 151 936-row output projection dominates.
-- Prefill processes prompt tokens one `step` each, so a 33-token prompt costs ~33 × ~0.76 s ≈ 25 s;
-  a batched prefill was not implemented.
-- Tiny-model decode is 17.7 µs/token vs numpy 229 µs (numpy recomputes 8-token forward per call).
-- Tokenizer encode of 100 KB (33 670 tokens) is 116.7 ms vs Python 224.2 ms; merge application is
-  O(symbols × merges) with binary-searched pair ranks.
-- Per-token scratch buffers `wnorm` / `wfn` / `wout` are reallocated in `step` (2 per layer per
-  token) — small but visible; preallocating them in `Session` is an easy win.
-- CLI/JSON escaping copies per byte; SSE body building is pre-sized.
-
-## Limitations
-
-See README "Status": buffered SSE, simplified pre-tokenizer, per-token lossy SSE text, whole-file
-load (no mmap), per-request KV cache, prompt truncation from the front, xorshift RNG, scalar math.
+See [CPU verification](CPU.md) for thread settings, limits, and the fixed-ID replay.
+The original `bench/results.json` remains an immutable historical measurement.
