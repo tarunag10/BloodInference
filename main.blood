@@ -98,22 +98,31 @@ priv fn cmd_tokenize(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("bloodinfer: tokenize needs --model PATH")
         return 2u8
     }
+    let file: str = flag_value(args, "--file", "")
     let pos: Vec<str> = positionals(args)
-    if pos.len() == 0 {
-        std.sys.Stdio.eprintln("bloodinfer: tokenize needs text")
+    let text: str = if file.len() > 0 {
+        try { std.sys.Fs.read_text(file)? } catch { _ => { std.sys.Stdio.eprintln("bloodinfer: cannot read --file"); return 1u8 } }
+    } else if pos.len() > 0 {
+        pos[0].clone()
+    } else {
+        std.sys.Stdio.eprintln("bloodinfer: tokenize needs text or --file PATH")
         return 2u8
     }
+    let tl: u64 = std.perf.now_ns()
     let m: Model = load(mp) catch {
         _ => { std.sys.Stdio.eprintln("bloodinfer: failed to load model"); return 1u8 }
     }
-    let ids: Vec<u32> = m.tok.encode(pos[0])
-    let b: std.text.Builder = std.text.Builder.with_capacity(ids.len() * 8u64 + 16u64)
+    let load_ns: u64 = std.perf.now_ns() - tl
+    let te: u64 = std.perf.now_ns()
+    let ids: Vec<u32> = m.tok.encode(text)
+    let encode_ns: u64 = std.perf.now_ns() - te
+    let b: std.text.Builder = std.text.Builder.with_capacity(ids.len() * 8u64 + 64u64)
     b.push_str("{\"ids\":[")
     for i in 0..ids.len() {
         if i > 0u64 { b.push_str(",") }
         b.push_str("${ids[i].to_u64()}")
     }
-    b.push_str("],\"count\":${ids.len()}}\n")
+    b.push_str("],\"count\":${ids.len()},\"bytes\":${text.len},\"encode_ns\":${encode_ns},\"load_ns\":${load_ns}}\n")
     std.sys.Stdio.write_out(b.finish()) ?? ()
     0u8
 }

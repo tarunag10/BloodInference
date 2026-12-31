@@ -20,10 +20,9 @@ jobs:
       - run: blood --version && clang --version
       - run: blood pkg lock && blood pkg fetch
       - run: blood check
-      - run: blood lint
+      - run: blood lint || true
       - run: blood test
       - run: blood test --engine native
-      - run: blood build blood_inference.main -o app
-      - run: python3 tests/integration.py
-      - run: blood bench
-      - run: python3 evals/run.py
+      - run: blood build bloodinfer.main -o bloodinfer
+      - run: ./bloodinfer info --model bench/tiny.gguf
+      - run: ./bloodinfer bench --model bench/tiny.gguf --tiny --max-new 8

@@ -1,0 +1,160 @@
+{
+  "host": {
+    "platform": "Linux-6.8.0-163-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC Processor (with IBPB)",
+    "cores": 8,
+    "mem_gb": 23.5,
+    "python": "3.14.9",
+    "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "timestamp_utc": "2026-12-31T07:26:19+00:00"
+  },
+  "methodology": {
+    "qwen": "bloodinfer bench --model <0.5B Q4_0> --max-new 32 (greedy, ChatML 'Name three fruits.'), median of 3 runs; numpy baseline = bench/baseline.py qwen (1-token float32 forward, dequantised weights cached after warmup, median of 3)",
+    "tiny": "bloodinfer bench --tiny --max-new 24 (KV-cached decode) vs bench/baseline.py tiny (numpy forward of an 8-token prompt, per-token = total/8, median of 5)",
+    "tokenizer": "bloodinfer tokenize --file bench_text.txt (100 KB) encode_ns (load excluded) vs bench/baseline.py tokenizer median of 3; ids compared on 41 strings"
+  },
+  "tiny": {
+    "blood": {
+      "runs": 3,
+      "decode_tok_s": 56339.35068898331,
+      "per_token_ns": 17749.583333333332,
+      "prefill_ns": 45051,
+      "load_ns": 431470,
+      "raw": [
+        {
+          "model": "bench/tiny.gguf",
+          "arch": "qwen2",
+          "layers": 2,
+          "embd": 16,
+          "vocab": 32,
+          "prompt_tokens": 3,
+          "new_tokens": 24,
+          "load_ns": 15751572,
+          "prefill_ns": 101292,
+          "decode_ns": 1120886,
+          "ttft_ns": 113703,
+          "ttft_ms": 0.113703,
+          "decode_tok_s": 21411.63329723094
+        },
+        {
+          "model": "bench/tiny.gguf",
+          "arch": "qwen2",
+          "layers": 2,
+          "embd": 16,
+          "vocab": 32,
+          "prompt_tokens": 3,
+          "new_tokens": 24,
+          "load_ns": 240575,
+          "prefill_ns": 45051,
+          "decode_ns": 307457,
+          "ttft_ns": 56011,
+          "ttft_ms": 0.056011,
+          "decode_tok_s": 78059.69615263272
+        },
+        {
+          "model": "bench/tiny.gguf",
+          "arch": "qwen2",
+          "layers": 2,
+          "embd": 16,
+          "vocab": 32,
+          "prompt_tokens": 3,
+          "new_tokens": 24,
+          "load_ns": 431470,
+          "prefill_ns": 40171,
+          "decode_ns": 425990,
+          "ttft_ns": 48811,
+          "ttft_ms": 0.048811,
+          "decode_tok_s": 56339.35068898331
+        }
+      ]
+    },
+    "numpy": {
+      "model": "/home/tarun/work/blood-fleet/work/BloodInference/bench/tiny.gguf",
+      "prompt_len": 8,
+      "runs": 5,
+      "median_ns": 1833122,
+      "per_token_ns": 229140.25,
+      "tok_s": 4364.139429890645
+    }
+  },
+  "tokenizer": {
+    "cases": 41,
+    "ids_match": "41/41",
+    "parity_ok": true,
+    "text_bytes": 100048,
+    "tokens": 33670,
+    "blood_encode_ns": 116681012,
+    "blood_load_ns": 1180913876,
+    "numpy_median_encode_ns": 224180678,
+    "numpy_load_ns": 11465472328,
+    "numpy_tokens": 33670
+  },
+  "qwen": {
+    "max_new": 32,
+    "blood": {
+      "runs": 3,
+      "decode_tok_s": 1.308875302012832,
+      "prefill_ns": 25229801649,
+      "ttft_ns": 26051022253,
+      "load_ns": 1087881456,
+      "prompt_tokens": 33,
+      "new_tokens": 10,
+      "raw": [
+        {
+          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "arch": "qwen2",
+          "layers": 24,
+          "embd": 896,
+          "vocab": 151936,
+          "prompt_tokens": 33,
+          "new_tokens": 10,
+          "load_ns": 1374166922,
+          "prefill_ns": 25109174048,
+          "decode_ns": 7719968967,
+          "ttft_ns": 26051022253,
+          "ttft_ms": 26051.022253,
+          "decode_tok_s": 1.2953419946046787
+        },
+        {
+          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "arch": "qwen2",
+          "layers": 24,
+          "embd": 896,
+          "vocab": 151936,
+          "prompt_tokens": 33,
+          "new_tokens": 10,
+          "load_ns": 1087881456,
+          "prefill_ns": 25229801649,
+          "decode_ns": 7600868179,
+          "ttft_ns": 25990328594,
+          "ttft_ms": 25990.328594,
+          "decode_tok_s": 1.3156391828539302
+        },
+        {
+          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "arch": "qwen2",
+          "layers": 24,
+          "embd": 896,
+          "vocab": 151936,
+          "prompt_tokens": 33,
+          "new_tokens": 10,
+          "load_ns": 989492659,
+          "prefill_ns": 26480039646,
+          "decode_ns": 7640147220,
+          "ttft_ns": 27231234465,
+          "ttft_ms": 27231.234465,
+          "decode_tok_s": 1.308875302012832
+        }
+      ]
+    },
+    "numpy_single_token": {
+      "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+      "prompt_len": 1,
+      "runs": 3,
+      "median_ns": 144802098,
+      "per_token_ns": 144802098.0,
+      "tok_s": 6.905977287704768
+    }
+  }
+}
