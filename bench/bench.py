@@ -2,7 +2,7 @@
 """Measured benchmark: BloodInference native binary vs numpy baselines.
 
 Run:
-  ~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py [--quick]
+  python3 bench/bench.py [--quick]
 
 Writes bench/results.json and prints a markdown table. Medians over 3 runs.
 Every number comes from a command run on this host.
@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / "bench"
 BIN = ROOT / "bloodinfer"
-QWEN = str(Path.home() / ".hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf")
+QWEN = str(Path.home() / ".cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf")
 
 ENV = dict(os.environ)
 ENV["PATH"] = str(Path.home() / ".blood/bin") + ":" + ENV.get("PATH", "")

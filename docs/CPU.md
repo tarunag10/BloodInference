@@ -9,7 +9,7 @@ Qwen2.5-0.5B-Instruct Q4_0 GGUF from CI. All commands below run from the checkou
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC="$HOME/.local/clang18/bin/clang"  # or an installed clang
-export MODEL="$HOME/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf"
+export MODEL="$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf"
 export BLOODINFER_MODEL="$MODEL" BLOOD_CPU=native BLOOD_THREADS=4 BLOOD_JOBS=2
 echo "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  $MODEL" | sha256sum -c -
 blood pkg fetch
@@ -41,7 +41,7 @@ The two socket tests bind temporary IPv4 loopback ports, then terminate their ow
 It can fully occupy the specified CPUs and use substantial memory bandwidth. Run when idle.
 
 ```bash
-MODEL="$HOME/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf" \
+MODEL="$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf" \
   BLOOD_JOBS=2 BLOOD_THREADS=4 COUNTS="1 4 8" RUNS=3 bash bench/cpu/run.sh
 ```
 

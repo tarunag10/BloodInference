@@ -17,7 +17,7 @@ from pathlib import Path
 
 import gguf
 
-DEFAULT_MODEL = str(Path.home() / ".hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf")
+DEFAULT_MODEL = str(Path.home() / ".cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf")
 
 STANDARD_CASES = [
     "Hello, world!",

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 BASE=53793ba893ca399ae56749899d674c384e4a6484
 LLAMA=a7a98e0fffed794396b3fbad4dcdbbc184963645
-export MODEL="${MODEL:-$HOME/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf}"
+export MODEL="${MODEL:-$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf}"
 export BLOODINFER_MODEL="$MODEL"
 export PATH="$HOME/.blood/bin:$PATH"
 if [[ -z ${BLOOD_CC:-} && -x $HOME/.local/clang18/bin/clang ]]; then

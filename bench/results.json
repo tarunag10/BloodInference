@@ -70,7 +70,7 @@
       ]
     },
     "numpy": {
-      "model": "/home/tarun/work/blood-fleet/work/BloodInference/bench/tiny.gguf",
+      "model": "BloodInference/bench/tiny.gguf",
       "prompt_len": 8,
       "runs": 5,
       "median_ns": 1833122,
@@ -102,7 +102,7 @@
       "new_tokens": 10,
       "raw": [
         {
-          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "model": "$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf",
           "arch": "qwen2",
           "layers": 24,
           "embd": 896,
@@ -117,7 +117,7 @@
           "decode_tok_s": 1.2953419946046787
         },
         {
-          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "model": "$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf",
           "arch": "qwen2",
           "layers": 24,
           "embd": 896,
@@ -132,7 +132,7 @@
           "decode_tok_s": 1.3156391828539302
         },
         {
-          "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+          "model": "$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf",
           "arch": "qwen2",
           "layers": 24,
           "embd": 896,
@@ -149,7 +149,7 @@
       ]
     },
     "numpy_single_token": {
-      "model": "/home/tarun/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf",
+      "model": "$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf",
       "prompt_len": 1,
       "runs": 3,
       "median_ns": 144802098,

@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE))
 import tiny_oracle  # noqa: E402
 import tokenizer_oracle  # noqa: E402
 
-QWEN = str(Path.home() / ".hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf")
+QWEN = str(Path.home() / ".cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf")
 TINY = str(HERE / "tiny.gguf")
 
 

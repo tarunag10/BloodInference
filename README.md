@@ -79,7 +79,7 @@ Not done yet:
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=$HOME/.local/clang18/bin/clang
-export MODEL=$HOME/.hermes/cache/models/qwen2.5-0.5b-instruct-q4_0.gguf
+export MODEL=$HOME/.cache/blood/models/qwen2.5-0.5b-instruct-q4_0.gguf
 
 export BLOOD_THREADS=4 BLOOD_CPU=native
 blood pkg fetch
@@ -221,7 +221,7 @@ SSE chat, 400s, 404/405) using `provide { App(...) } { http.call(...) }` with th
 
 Measured on this host: **AMD EPYC Processor (with IBPB), 8 cores, 23.5 GB RAM**, Linux
 6.8.0-163-generic x86_64, Python 3.14.9 (numpy 2.6.0), Blood 0.0.28, single-threaded. Reproduce with
-`~/.hermes/cache/scratch/bench-venv/bin/python bench/bench.py` (medians over 3 runs; raw runs and
+`python3 bench/bench.py` (medians over 3 runs; raw runs and
 methodology in `bench/results.json`).
 
 | Measurement | Blood | Baseline |
