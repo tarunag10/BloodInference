@@ -14,3 +14,4 @@ __pycache__/
 bench/*.gguf.tmp
 bench/results/
 *.bin
+.vercel/
